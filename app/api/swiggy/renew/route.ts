@@ -9,13 +9,14 @@
 // server-side. No laptop, no env edit, no redeploy.
 //
 // The PKCE verifier and state never leave the server unprotected: they ride in
-// an httpOnly SameSite=Lax cookie scoped to the callback path, which is also
+// a signed, httpOnly SameSite=Lax cookie scoped to the callback path, which is also
 // the callback's CSRF gate — a hit that didn't start here carries no cookie
 // and is refused.
 
 import { randomBytes, createHash } from "node:crypto";
 import { swiggyGate } from "@/lib/swiggy-gate";
 import { logEvent } from "@/lib/api-guard";
+import { RENEW_TTL_SEC, sealRenew } from "@/lib/renewCookie";
 import { discover } from "@/scripts/swiggy-oauth";
 
 const SCOPE = "mcp:tools";
@@ -71,9 +72,7 @@ export async function POST(request: Request) {
     consent.searchParams.set("code_challenge", challenge);
     consent.searchParams.set("code_challenge_method", "S256");
 
-    const payload = b64url(
-      Buffer.from(JSON.stringify({ s: state, v: verifier, c: clientId, r: redirectUri }))
-    );
+    const payload = sealRenew({ s: state, v: verifier, c: clientId, r: redirectUri });
     // Path covers /api/swiggy/renew/callback; Lax survives the top-level
     // redirect back from Swiggy. 10 minutes is the consent's lifetime here —
     // scripts/swiggy-auth.ts gives the phone + OTP 5.
@@ -82,7 +81,7 @@ export async function POST(request: Request) {
       "Path=/api/swiggy/renew",
       "HttpOnly",
       "SameSite=Lax",
-      "Max-Age=600",
+      `Max-Age=${RENEW_TTL_SEC}`,
       ...(proto === "https" ? ["Secure"] : []),
     ].join("; ");
 

@@ -5,6 +5,7 @@ import { ChevronDown, Clock, MapPin, RefreshCw, Sparkles, X } from "lucide-react
 import { parseFallback } from "@/lib/decide-fallback";
 import { geocodeArea } from "@/lib/places";
 import { BENGALURU_AREA_OPTIONS } from "@/lib/areas";
+import { ownerHeaders } from "@/lib/sync/client";
 import { TAG_OPTIONS } from "@/lib/types";
 import type { DecideQuery } from "@/lib/decide";
 
@@ -325,7 +326,7 @@ export default function AskSheet({
     try {
       const res = await fetch("/api/decide", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...ownerHeaders() },
         body: JSON.stringify({ prompt: text }),
       });
       const data = await res.json();

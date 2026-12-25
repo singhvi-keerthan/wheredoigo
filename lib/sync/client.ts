@@ -543,9 +543,8 @@ export async function connectAs(
 // ---- "is this Keerthan's own device?" --------------------------------------
 //
 // Asked once per page load and cached, because the answer cannot change without
-// a reconnect. Defaults to FALSE and only ever upgrades: the thing it gates is
-// whether to draw Keerthan's face on the map, and a stranger seeing it for a
-// moment while a fetch resolves is the one outcome worth designing against.
+// a reconnect. Defaults to FALSE and only ever upgrades: it gates the controls
+// that only work for the site owner, and a stranger should never see them flash.
 let siteOwner: boolean | null = null;
 const siteOwnerListeners = new Set<() => void>();
 
@@ -605,6 +604,13 @@ export function savedPhone(): string | null {
 // otherwise read null and be told it is not the owner.
 export function ownerToken(): string | null {
   return owner ?? lsGet(OWNER_KEY);
+}
+
+// The same key as a request header, for the routes that count calls: the site
+// owner's devices draw on their own daily pool there (lib/paidGate.ts).
+export function ownerHeaders(): Record<string, string> {
+  const key = ownerToken();
+  return key ? { Authorization: `Bearer ${key}` } : {};
 }
 
 // What the SERVER holds for this device's library — counts only, no records.

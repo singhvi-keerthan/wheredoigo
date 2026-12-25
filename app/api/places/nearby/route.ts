@@ -1,5 +1,6 @@
 import { FIELD_MASK_SEARCH, mapGooglePlace } from "@/lib/google";
 import { crossOrigin, forbidden } from "@/lib/api-guard";
+import { paidGate, validLatLng } from "@/lib/paidGate";
 
 // Nearby Search (New), distance-ranked in a circle sized to the GPS fix's own
 // reported accuracy. Powers the "pin where I am" picker: reverse-match the
@@ -19,10 +20,14 @@ export async function POST(request: Request) {
   } catch {
     return Response.json({ error: "bad_request", results: [] }, { status: 400 });
   }
-  if (typeof body.lat !== "number" || typeof body.lng !== "number") {
+  if (!validLatLng(body?.lat, body?.lng)) {
     return Response.json({ error: "bad_request", results: [] }, { status: 400 });
   }
-  const radius = Math.min(3000, Math.max(120, body.accuracy ?? 120));
+  const accuracy = typeof body.accuracy === "number" ? body.accuracy : 120;
+  const radius = Math.min(3000, Math.max(120, accuracy));
+
+  const refused = await paidGate(request, "nearby");
+  if (refused) return refused;
 
   try {
     const res = await fetch("https://places.googleapis.com/v1/places:searchNearby", {
@@ -42,11 +47,8 @@ export async function POST(request: Request) {
     });
 
     if (!res.ok) {
-      const detail = await res.text();
-      return Response.json(
-        { error: "places_error", status: res.status, detail, results: [] },
-        { status: 200 }
-      );
+      console.error("[places] nearby failed", res.status);
+      return Response.json({ error: "places_error", results: [] }, { status: 200 });
     }
 
     const data = await res.json();

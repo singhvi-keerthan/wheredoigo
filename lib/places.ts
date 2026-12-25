@@ -4,6 +4,7 @@ import type { GooglePlace } from "./google";
 import { isAreaResult } from "./geo";
 import { addPhoto, updatePlace, getPlace } from "./store";
 import { searchBias } from "./bias";
+import { ownerHeaders } from "./sync/client";
 
 // Thin client wrappers around the server route handlers. Keep the response
 // types aligned with GooglePlace so the UI maps once.
@@ -17,7 +18,7 @@ export async function searchPlaces(
   try {
     const res = await fetch("/api/places/search", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...ownerHeaders() },
       body: JSON.stringify({ query, ...(center ?? {}) }),
       signal,
     });
@@ -33,7 +34,8 @@ export async function getPlaceDetails(
 ): Promise<GooglePlace | null> {
   try {
     const res = await fetch(
-      `/api/places/details?placeId=${encodeURIComponent(placeId)}`
+      `/api/places/details?placeId=${encodeURIComponent(placeId)}`,
+      { headers: ownerHeaders() }
     );
     const data = await res.json();
     return data.result ?? null;
@@ -65,7 +67,7 @@ export async function nearbyPlaces(
   try {
     const res = await fetch("/api/places/nearby", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...ownerHeaders() },
       body: JSON.stringify({ lat, lng, accuracy }),
     });
     const data = await res.json();
@@ -141,7 +143,8 @@ export async function attachGooglePhoto(placeId: string, photoName: string | nul
   if (!photoName) return;
   try {
     const res = await fetch(
-      `/api/places/photo?name=${encodeURIComponent(photoName)}`
+      `/api/places/photo?name=${encodeURIComponent(photoName)}`,
+      { headers: ownerHeaders() }
     );
     const data = await res.json();
     // Checked again on arrival: another attach may have landed while this one

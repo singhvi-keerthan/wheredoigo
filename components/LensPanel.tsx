@@ -6,7 +6,7 @@ import { X, Search, ChevronLeft, ChevronDown, Map as MapIcon, Clock } from "luci
 import type { DecideQuery } from "@/lib/decide";
 import { buildSearchPlan, type SwiggySearchPlan } from "@/lib/swiggyTerms";
 import type { DeckSource } from "@/lib/deck";
-import { useIsSiteOwner } from "@/lib/sync/client";
+import { ownerHeaders, useIsSiteOwner } from "@/lib/sync/client";
 import { askOnOpen, setAskOnOpen } from "@/lib/entryPref";
 import { parseFallback } from "@/lib/decide-fallback";
 import { geocodeArea } from "@/lib/places";
@@ -268,7 +268,7 @@ export default function LensPanel({
     try {
       const res = await fetch("/api/decide", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...ownerHeaders() },
         body: JSON.stringify({ prompt: text }),
         // A stalled request must not hold Apply disabled for ever; a timeout
         // lands in the catch and falls back to the keyword parser.

@@ -154,6 +154,7 @@ export default function MenuSheet({
         <p className="mb-2 text-[11px] font-bold uppercase tracking-[0.08em]" style={{ color: "var(--text-tertiary)" }}>
           Recommendations
         </p>
+        {/* eslint-disable-next-line @next/next/no-html-link-for-pages -- a full load on purpose: the two screens hold different libraries */}
         <a
           href="/"
           className="press mb-5 flex w-full items-center gap-3 rounded-[var(--radius)] px-3.5 py-3 text-left no-underline"

@@ -53,12 +53,21 @@ export interface LimitResult {
 // One window's worth of attempts for `bucket`. Returns ok=false once `limit` is
 // exceeded within `windowSec`.
 //
-// FAILS OPEN on a database error, and says so in the log. The alternative —
+// By default it FAILS OPEN on a database error, and says so in the log. The alternative —
 // failing closed — turns a Neon blip into a total outage of sync AND Swiggy for
 // everyone, to prevent abuse that is not in progress. The bet is that a limiter
 // outage is short and rare; the log line is what makes it visible if it isn't.
-export async function rateLimit(bucket: string, limit: number, windowSec: number): Promise<LimitResult> {
-  if (!sql) return { ok: true, count: 0, limit }; // no sync DB configured → nothing to guard
+//
+// `strict` FAILS CLOSED, for the budgets where an uncounted call is the harm
+// itself: metered spend, library sign-ups and key guessing. A production
+// deploy with no database refuses these too; dev and tests are let through.
+export async function rateLimit(
+  bucket: string,
+  limit: number,
+  windowSec: number,
+  { strict = false }: { strict?: boolean } = {}
+): Promise<LimitResult> {
+  if (!sql) return { ok: !strict || process.env.NODE_ENV !== "production", count: 0, limit };
   try {
     await ensure();
     // Window start is computed in SQL (to_timestamp of a floored epoch) so every
@@ -77,9 +86,18 @@ export async function rateLimit(bucket: string, limit: number, windowSec: number
     }
     return { ok: count <= limit, count, limit };
   } catch (err) {
-    console.error("[ratelimit] check failed — FAILING OPEN", { bucket, err: String(err) });
-    return { ok: true, count: 0, limit };
+    console.error(`[ratelimit] check failed — FAILING ${strict ? "CLOSED" : "OPEN"}`, { bucket, err: String(err) });
+    return { ok: !strict, count: 0, limit };
   }
+}
+
+// The guessing budget: how many keys that open NO library one address may
+// present in an hour. One bucket for every route that reveals whether a key is
+// real, so the limit cannot be sidestepped by asking a different one.
+const MISS = { limit: 20, windowSec: 3600 };
+
+export function chargeMiss(request: Request): Promise<LimitResult> {
+  return rateLimit(`sync:miss:${clientIp(request)}`, MISS.limit, MISS.windowSec, { strict: true });
 }
 
 export function tooMany(): Response {

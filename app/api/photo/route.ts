@@ -1,8 +1,9 @@
 import { put } from "@vercel/blob";
 import { crossOrigin, forbidden, unauthorized, ownerFrom, ownerTag, logEvent } from "@/lib/api-guard";
-import { rateLimit, clientIp, tooMany } from "@/lib/ratelimit";
+import { chargeMiss, rateLimit, clientIp, tooMany } from "@/lib/ratelimit";
 import { LIMITS, photoQuota, recordPhoto } from "@/lib/quota";
 import { photoBlobPutOptions } from "@/lib/photoBlob";
+import { ensureSchema, ownerExists } from "@/lib/sync/db";
 
 // Photo bytes for cross-device sync. The Blob store is PRIVATE, so bytes are
 // never publicly reachable — uploads and reads both go through here, gated by
@@ -32,6 +33,21 @@ export async function POST(request: Request) {
   if (!limited.ok) {
     logEvent("photo", "rate_limited", { owner: ownerTag(own), count: limited.count, limit: limited.limit });
     return tooMany();
+  }
+
+  // Storage is for libraries that exist. Any 64-hex string has the shape of a
+  // key, and records always sync before photos do, so a real device is already
+  // registered by the time it gets here.
+  try {
+    await ensureSchema();
+    if (!(await ownerExists(own))) {
+      if (!(await chargeMiss(request)).ok) return tooMany();
+      logEvent("photo", "unknown_library", { owner: ownerTag(own) });
+      return forbidden();
+    }
+  } catch {
+    logEvent("photo", "owner_check_failed", { owner: ownerTag(own) });
+    return Response.json({ error: "upload_failed" }, { status: 500 });
   }
 
   // base64 inflates by 4/3, so the encoded body is bigger than the stored image.

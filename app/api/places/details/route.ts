@@ -1,5 +1,6 @@
 import { FIELD_MASK_DETAIL, mapGooglePlace } from "@/lib/google";
 import { crossOrigin, forbidden } from "@/lib/api-guard";
+import { paidGate, PLACE_ID_RE } from "@/lib/paidGate";
 
 // Place Details (New). Used to refresh rating / price / hours for an existing
 // pin (the ~30-day enrichment rule). Server-side: key stays secret.
@@ -9,7 +10,10 @@ export async function GET(request: Request) {
   if (!key) return Response.json({ error: "no_key" }, { status: 200 });
 
   const placeId = new URL(request.url).searchParams.get("placeId");
-  if (!placeId) return Response.json({ error: "missing_placeId" }, { status: 400 });
+  if (!placeId || !PLACE_ID_RE.test(placeId)) return Response.json({ error: "bad_placeId" }, { status: 400 });
+
+  const refused = await paidGate(request, "details");
+  if (refused) return refused;
 
   try {
     const res = await fetch(
@@ -23,11 +27,8 @@ export async function GET(request: Request) {
     );
 
     if (!res.ok) {
-      const detail = await res.text();
-      return Response.json(
-        { error: "places_error", status: res.status, detail },
-        { status: 200 }
-      );
+      console.error("[places] details failed", res.status);
+      return Response.json({ error: "places_error" }, { status: 200 });
     }
 
     const data = await res.json();

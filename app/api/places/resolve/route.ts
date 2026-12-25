@@ -1,4 +1,6 @@
 import { crossOrigin, forbidden } from "@/lib/api-guard";
+import { expandMapsLink, isMapsUrl } from "@/lib/mapsLink";
+import { clientIp, rateLimit, tooMany } from "@/lib/ratelimit";
 
 // Expand a shared Google Maps link — including the short maps.app.goo.gl form
 // every phone actually shares — by following its redirects server-side, then
@@ -6,15 +8,7 @@ import { crossOrigin, forbidden } from "@/lib/api-guard";
 // and coordinates (!3d…!4d… is the place's own point; @lat,lng is just the
 // viewport, kept as a fallback). No Places API call here; the client text-
 // searches the extracted name to land on a real place id.
-const ALLOWED_HOSTS = new Set([
-  "maps.app.goo.gl",
-  "goo.gl",
-  "maps.google.com",
-  "www.google.com",
-  "google.com",
-  "maps.google.co.in",
-  "www.google.co.in",
-]);
+const PER_IP_HOUR = 60;
 
 export async function POST(request: Request) {
   if (crossOrigin(request)) return forbidden();
@@ -32,20 +26,15 @@ export async function POST(request: Request) {
   } catch {
     return Response.json({ error: "bad_url" }, { status: 400 });
   }
-  if (parsed.protocol !== "https:" || !ALLOWED_HOSTS.has(parsed.hostname)) {
+  if (!isMapsUrl(parsed)) {
     return Response.json({ error: "bad_url" }, { status: 400 });
   }
 
-  try {
-    const res = await fetch(parsed.href, { redirect: "follow" });
-    let final = res.url || parsed.href;
+  const limited = await rateLimit(`resolve:${clientIp(request)}`, PER_IP_HOUR, 3600);
+  if (!limited.ok) return tooMany();
 
-    // Consent interstitial wraps the real URL in ?continue=
-    if (final.includes("consent.google.")) {
-      const cont = new URL(final).searchParams.get("continue");
-      if (cont) final = cont;
-    }
-    const decoded = decodeURIComponent(final);
+  try {
+    const decoded = decodeURIComponent(await expandMapsLink(parsed));
 
     const nameMatch = decoded.match(/\/maps\/place\/([^/@]+)/);
     const name = nameMatch ? nameMatch[1].replace(/\+/g, " ").trim() : null;

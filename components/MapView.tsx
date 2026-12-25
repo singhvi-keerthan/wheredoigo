@@ -11,7 +11,6 @@ import MapMarker from "./MapMarker";
 import { MAP_BACKGROUND, MAP_STYLES } from "./mapStyle";
 import Pin, { type PinVariant } from "./Pin";
 import PlaceGlyph from "./PlaceGlyph";
-import { useIsSiteOwner } from "@/lib/sync/client";
 import { launchedFromHomeScreen } from "./InstalledAppRedirect";
 
 // A browser key: visible to everyone by design, so it must be restricted to this
@@ -96,13 +95,12 @@ function MapCanvas({ places, selectedId, onSelect, shared = false }: MapViewProp
   const dragged = useRef(false);
 
   // Live "you are here": watch the GPS fix and drop the avatar marker at it.
-  // Startup DOES ask for location, deliberately: the avatar is a first-class
+  // Startup DOES ask for location, deliberately: your dot is a first-class
   // part of this screen and the map opens on your position, so there is nothing
   // to defer the question for. (An earlier revision gated the watch on an
   // already-granted permission to avoid a startup prompt — that silently
   // removed the marker for anyone who had never been asked.) Only an outright
   // denial stops the watch; the location is used to draw you, never stored.
-  const isSiteOwner = useIsSiteOwner();
   const [me, setMe] = useState<{ lat: number; lng: number } | null>(null);
   useEffect(() => {
     // An old home-screen install still launches at "/", the share view, and
@@ -371,36 +369,17 @@ function MapCanvas({ places, selectedId, onSelect, shared = false }: MapViewProp
         );
       })}
 
-      {/* live "you are here" — the avatar at my current GPS fix. Sits above the
-          place pins but below a selected one; never intercepts map gestures. */}
+      {/* live "you are here" — the standard blue dot, centred on the GPS fix.
+          Sits above the place pins but below a selected one; never intercepts
+          map gestures. */}
       {me && (
-        <MapMarker lat={me.lat} lng={me.lng} anchor="bottom" zIndex={5} interactive={false}>
+        <MapMarker lat={me.lat} lng={me.lng} anchor="center" zIndex={5} interactive={false}>
           <div className="me-marker light-on" aria-label="You are here">
             <span className="me-pulse" />
-            <span className="me-shadow" />
-            {/* The avatar is a picture of Keerthan, so only Keerthan gets it.
-                Until the /app move this was safe by accident: the app had one
-                user, and `shared` alone told the two apart. Now other people
-                keep libraries at /app, and every one of them was being drawn on
-                their OWN map as him.
-
-                `isSiteOwner` is a boolean fetched from /api/me — the comparison
-                happens server-side because PUBLIC_OWNER_HASH is a write bearer
-                and cannot be shipped to a browser to be compared here.
-
-                Everyone else gets the standard blue dot, which is not a
-                consolation prize: it is the convention every map app uses for
-                "you are here", and it is what the share view already showed.
-                The share view keeps it even for Keerthan — there the places are
-                the subject and the viewer is incidental. */}
-            {shared || !isSiteOwner ? (
-              <span
-                className="block rounded-full"
-                style={{ width: 16, height: 16, background: "#2b6df6", border: "2.5px solid #fff", boxShadow: "0 2px 8px rgba(0,0,0,0.35)" }}
-              />
-            ) : (
-              <img src="/me.png" alt="" className="me-avatar" draggable={false} />
-            )}
+            <span
+              className="relative block rounded-full"
+              style={{ width: 16, height: 16, background: "#2b6df6", border: "2.5px solid #fff", boxShadow: "0 2px 8px rgba(0,0,0,0.35)" }}
+            />
           </div>
         </MapMarker>
       )}

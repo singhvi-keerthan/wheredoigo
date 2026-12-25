@@ -2,6 +2,7 @@ import Anthropic from "@anthropic-ai/sdk";
 import { buildDecideInstruction, DECIDE_SCHEMA, sanitizeQuery } from "@/lib/decide-prompt";
 import { after } from "next/server";
 import { crossOrigin, forbidden } from "@/lib/api-guard";
+import { MAX_PROMPT, paidGate } from "@/lib/paidGate";
 import { logAsk } from "@/lib/askLog";
 
 // The NL layer for Ask. Parses free text ("date night, something new, under
@@ -39,11 +40,13 @@ export async function POST(request: Request) {
 
   let prompt = "";
   try {
-    prompt = (await request.json())?.prompt?.trim() ?? "";
+    const raw = (await request.json())?.prompt;
+    prompt = typeof raw === "string" ? raw.trim() : "";
   } catch {
     return Response.json({ error: "bad_request" }, { status: 400 });
   }
   if (!prompt) return Response.json({ error: "empty" }, { status: 200 });
+  if (prompt.length > MAX_PROMPT) return Response.json({ error: "too_long" }, { status: 400 });
 
   // Every answer leaves one row in the ask log (lib/askLog.ts): the prompt and
   // what became of it, so a bad deck can be read back from what was asked.
@@ -57,6 +60,9 @@ export async function POST(request: Request) {
 
   const key = process.env.ANTHROPIC_API_KEY;
   if (!key) return answer({ error: "no_key" }, { parsedBy: "error", error: "no_key" });
+
+  const refused = await paidGate(request, "ask");
+  if (refused) return refused;
 
   try {
     const message = await anthropic(key).messages.create({

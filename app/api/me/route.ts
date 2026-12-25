@@ -6,7 +6,7 @@ import { crossOrigin, forbidden, isSiteOwner, logEvent } from "@/lib/api-guard";
 // is against PUBLIC_OWNER_HASH, and that value is a write bearer: /api/sync and
 // /api/photo both accept it as authorization, so shipping it to a client — even
 // a prefix of it — would hand out the keys to the library in exchange for
-// picking an avatar. The hash stays on the server; the client sends the owner
+// deciding which controls to show. The hash stays on the server; the client sends the owner
 // key it already holds and gets back one bit about itself.
 //
 // A device with no key, or the wrong one, gets `false`. There is nothing here

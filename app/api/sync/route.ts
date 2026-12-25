@@ -1,5 +1,5 @@
 import { crossOrigin, forbidden, unauthorized, ownerFrom, ownerTag, logEvent } from "@/lib/api-guard";
-import { rateLimit, clientIp, tooMany } from "@/lib/ratelimit";
+import { chargeMiss, rateLimit, clientIp, tooMany } from "@/lib/ratelimit";
 import { LIMITS, placeCount } from "@/lib/quota";
 import {
   ensureSchema,
@@ -49,7 +49,10 @@ import {
 // used to be charged as guesses; the first two were also told their own key
 // opened nothing.
 const BUSY = { limit: 600, windowSec: 3600 };
-const MISS = { limit: 20, windowSec: 3600 };
+// (MISS itself lives in lib/ratelimit.ts: /api/photo spends from it too.)
+//
+// New libraries one address may create in a day. Existing ones never count.
+const NEW_LIBRARY = { limit: 10, windowSec: 86400 };
 
 async function overBusy(request: Request): Promise<boolean> {
   const r = await rateLimit(`sync:busy:${clientIp(request)}`, BUSY.limit, BUSY.windowSec);
@@ -58,7 +61,7 @@ async function overBusy(request: Request): Promise<boolean> {
 }
 
 async function overMiss(request: Request): Promise<boolean> {
-  const r = await rateLimit(`sync:miss:${clientIp(request)}`, MISS.limit, MISS.windowSec);
+  const r = await chargeMiss(request);
   if (!r.ok) logEvent("sync", "rate_limited", { budget: "miss", count: r.count, limit: r.limit });
   return !r.ok;
 }
@@ -178,6 +181,14 @@ export async function POST(request: Request) {
 
   try {
     await ensureSchema();
+
+    if (!(await ownerExists(own))) {
+      const fresh = await rateLimit(`sync:new:${clientIp(request)}`, NEW_LIBRARY.limit, NEW_LIBRARY.windowSec, { strict: true });
+      if (!fresh.ok) {
+        logEvent("sync", "rate_limited", { budget: "new_library", count: fresh.count, limit: fresh.limit });
+        return tooMany();
+      }
+    }
 
     // A push is what makes an owner real — including an empty one, which is how
     // a device registers a brand-new library before it holds anything.

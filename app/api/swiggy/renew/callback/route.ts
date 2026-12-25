@@ -4,11 +4,12 @@
 // reads it (lib/swiggyToken.ts). By the time the success page renders, the
 // deck is already live again — nothing else to run, nothing to deploy.
 //
-// The gate here is the httpOnly cookie the start route set: it carries the
+// The gate here is the signed httpOnly cookie the start route set: it carries the
 // state and PKCE verifier, so a request that didn't begin as Keerthan's
 // renewal has no cookie, fails the state check, and exchanges nothing.
 
 import { logEvent } from "@/lib/api-guard";
+import { openRenew, type RenewState } from "@/lib/renewCookie";
 import { probeBearer } from "@/lib/swiggyMcp";
 import { saveSwiggyCredentials, bustSwiggyTokenCache } from "@/lib/swiggyToken";
 import { discover, expiryOf, type TokenResponse } from "@/scripts/swiggy-oauth";
@@ -40,23 +41,10 @@ function page(title: string, body: string, status = 200): Response {
   });
 }
 
-interface RenewCookie {
-  s: string; // state
-  v: string; // PKCE verifier
-  c: string; // client id
-  r: string; // exact redirect_uri the consent was started with
-}
-
-function readCookie(request: Request): RenewCookie | null {
+function readCookie(request: Request): RenewState | null {
   const header = request.headers.get("cookie") ?? "";
   const match = /(?:^|;\s*)swiggy_renew=([^;]+)/.exec(header);
-  if (!match) return null;
-  try {
-    const parsed = JSON.parse(Buffer.from(match[1], "base64url").toString()) as Partial<RenewCookie>;
-    return parsed.s && parsed.v && parsed.c && parsed.r ? (parsed as RenewCookie) : null;
-  } catch {
-    return null;
-  }
+  return match ? openRenew(match[1]) : null;
 }
 
 export async function GET(request: Request) {

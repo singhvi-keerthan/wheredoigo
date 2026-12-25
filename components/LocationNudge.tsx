@@ -61,6 +61,7 @@ export default function LocationNudge() {
   // "locating" is not a problem worth reporting until it has gone on too long —
   // that is what the grace period decides.
   const broken = status === "denied" || status === "unavailable" || (status === "locating" && graceOver);
+  // eslint-disable-next-line react-hooks/purity -- the snooze is checked against the clock on each render
   const show = broken && Date.now() >= snoozedUntil;
 
   if (!show && !explain) return null;
