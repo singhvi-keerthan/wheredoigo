@@ -142,7 +142,7 @@ export default function AppShell() {
   const capturePins = (): RevealSpec["pins"] => {
     if (typeof document === "undefined") return [];
     const byName = new Map(places.map((p) => [p.name, p]));
-    return [...document.querySelectorAll<HTMLElement>(".maplibregl-marker > button[aria-label]")]
+    return [...document.querySelectorAll<HTMLElement>(".map-marker > button[aria-label]")]
       .map((node) => {
         const r = node.getBoundingClientRect();
         const place = byName.get(node.getAttribute("aria-label") ?? "");
@@ -811,7 +811,7 @@ export default function AppShell() {
           </div>
 
           {/* search dock — glass search + white add */}
-          <div className="flex items-center gap-2.5 px-[18px] pb-[max(1.25rem,env(safe-area-inset-bottom))]">
+          <div className="flex items-center gap-2.5 px-[18px] pb-[max(1.9rem,env(safe-area-inset-bottom))]">
             <button
               onClick={() => setPaletteOpen(true)}
               className="press flex flex-1 items-center gap-2.5 text-left"

@@ -275,7 +275,7 @@ export default function PublicShell({ places, updatedAgo }: { places: Place[]; u
           </div>
 
           {/* search takes the whole row — there is no + on this screen */}
-          <div className="flex items-center px-[18px] pb-[max(1.25rem,env(safe-area-inset-bottom))]">
+          <div className="flex items-center px-[18px] pb-[max(1.9rem,env(safe-area-inset-bottom))]">
             <button
               onClick={() => setSearchOpen(true)}
               className="press flex flex-1 items-center gap-2.5 text-left"

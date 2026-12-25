@@ -10,7 +10,7 @@ them — fix the divergence, don't improvise a third way).
 carries the colour; the chrome is warm charcoal and tactile. Benchmark feel:
 Beli (photo-forward warmth) + Partiful (rounded, springy delight).
 
-1. **Map** — light ivory paper (CARTO Positron retuned on load: land `#f3f3f0`,
+1. **Map** — light ivory paper (Google Maps styled in `components/mapStyle.ts`: land `#f3f3f0`,
    lightened roads, gray-ink labels with pale halos). Gets the full screen.
 2. **Floating controls** — dark **glass** (`--glass`: `rgba(22,24,30,0.66)` +
    22px blur): masthead button, filter tray, search dock, toast, empty state.

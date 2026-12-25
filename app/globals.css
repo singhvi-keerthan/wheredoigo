@@ -421,12 +421,8 @@ body {
 
 /* The map's own markers hand over to the drawn lights the moment the wash
    starts — otherwise you'd watch two sets of pins, one of them flying. */
-/* !important is load-bearing, not laziness: maplibre writes `opacity` as an
-   INLINE style on every marker (it owns that property for occlusion fading), so
-   a class rule loses to it and you end up watching two sets of pins — the real
-   ones sitting still and the drawn ones flying off. */
-.reveal-on .maplibregl-marker {
-  opacity: 0 !important;
+.reveal-on .map-marker {
+  opacity: 0;
   transition: opacity 0.18s ease 0.16s;
 }
 

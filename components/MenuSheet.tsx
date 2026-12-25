@@ -294,8 +294,8 @@ export default function MenuSheet({
           </Link>
         </div>
 
-        {/* Dining attribution — same reason as the map one below:
-            the source gets a visible credit. This is the standing app-level notation; the
+        {/* Dining attribution — the source gets a visible credit (Google's own sits on
+            the map itself). This is the standing app-level notation; the
             per-surface ones live on the cards and sheets that show MCP data. */}
         <div className="mt-4 flex flex-wrap items-baseline gap-x-1.5 px-1">
           <span className="text-[11px]" style={{ color: "var(--text-tertiary)" }}>
@@ -304,18 +304,6 @@ export default function MenuSheet({
           <PoweredBySwiggy />
         </div>
 
-        {/* Map attribution is legally required to stay visible. */}
-        <p className="mt-3 px-1 text-[11px]" style={{ color: "var(--text-tertiary)" }}>
-          Map data ©{" "}
-          <a href="https://carto.com/about-carto/" target="_blank" rel="noreferrer" className="underline">
-            CARTO
-          </a>
-          , ©{" "}
-          <a href="https://www.openstreetmap.org/about/" target="_blank" rel="noreferrer" className="underline">
-            OpenStreetMap
-          </a>{" "}
-          contributors
-        </p>
         <input ref={fileRef} type="file" accept="application/json,.json" hidden onChange={doImport} />
       </div>
     </div>

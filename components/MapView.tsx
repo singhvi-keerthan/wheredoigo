@@ -1,20 +1,27 @@
 "use client";
 
-import Map, { Marker, type MapRef } from "react-map-gl/maplibre";
-import "maplibre-gl/dist/maplibre-gl.css";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { APIProvider, Map, useMap } from "@vis.gl/react-google-maps";
+import { useEffect, useRef, useState } from "react";
 import type { Place } from "@/lib/types";
 import { displayState } from "@/lib/types";
 import { DEFAULT_VIEW } from "@/lib/seed";
 import { cityOf } from "@/lib/city";
 import { noteGpsFix, noteMapCenter, onGeoGranted, noteGeoStatus } from "@/lib/bias";
+import MapMarker from "./MapMarker";
+import { MAP_BACKGROUND, MAP_STYLES } from "./mapStyle";
 import Pin, { type PinVariant } from "./Pin";
 import PlaceGlyph from "./PlaceGlyph";
 import { useIsSiteOwner } from "@/lib/sync/client";
 import { launchedFromHomeScreen } from "./InstalledAppRedirect";
 
-// Keyless light vector style (CARTO positron), retuned to warm ivory/paper.
-const MAP_STYLE = "https://basemaps.cartocdn.com/gl/positron-gl-style/style.json";
+// A browser key: visible to everyone by design, so it must be restricted to this
+// site and to the Maps JavaScript API. Never the server's GOOGLE_PLACES_API_KEY.
+const MAPS_KEY = process.env.NEXT_PUBLIC_GOOGLE_MAPS_KEY ?? "";
+
+// Google's zoom numbers run one higher than the 512px-tile scale the rest of
+// the app (DEFAULT_VIEW, lib/bias.ts) was tuned on: its 14 shows the same
+// ground as our 13. Convert at this boundary and nowhere else.
+const ZOOM_SHIFT = 1;
 
 const STATE_VAR: Record<string, string> = {
   watchlist: "--s-watchlist",
@@ -33,7 +40,7 @@ function cssVar(name: string): string {
 // opening frame. Ties keep the first city seen, which is stable because the
 // records arrive in a fixed order.
 function largestCity(places: Place[]): Place[] {
-  // A plain record, not a Map — `Map` is react-map-gl's component in this file.
+  // A plain record, not a Map — `Map` is the map component in this file.
   const byCity: Record<string, Place[]> = {};
   for (const p of places) {
     const key = cityOf(p) || "?";
@@ -50,22 +57,18 @@ function largestCity(places: Place[]): Place[] {
 // places are on the map (even two overlapping label-stickers read as clutter).
 // The map opens on you at neighbourhood zoom — close enough to read the street
 // you are standing on, not so close that nothing else is on screen.
-const ME_ZOOM = 14;
+const ME_ZOOM = 14 + ZOOM_SHIFT;
 // How long the saved-places fit waits for a location fix before giving up and
 // taking the view itself. Long enough for a warm fix, short enough that a denied
 // or absent one is not a visible stall.
 const LOCATION_GRACE_MS = 1800;
 
 function bandFor(zoom: number): PinVariant {
-  return zoom >= 13.5 ? "full" : zoom >= 12 ? "disc" : "dot";
+  const z = zoom - ZOOM_SHIFT;
+  return z >= 13.5 ? "full" : z >= 12 ? "disc" : "dot";
 }
 
-export default function MapView({
-  places,
-  selectedId,
-  onSelect,
-  shared = false,
-}: {
+interface MapViewProps {
   places: Place[];
   selectedId: string | null;
   onSelect: (id: string | null) => void;
@@ -75,10 +78,22 @@ export default function MapView({
   // their own empty neighbourhood and never see a pin), and the "you are here"
   // marker drops the avatar, because that face is his.
   shared?: boolean;
-}) {
-  const mapRef = useRef<MapRef | null>(null);
-  const [band, setBand] = useState<PinVariant>(() => bandFor(DEFAULT_VIEW.zoom));
+}
+
+export default function MapView(props: MapViewProps) {
+  return (
+    <APIProvider apiKey={MAPS_KEY}>
+      <MapCanvas {...props} />
+    </APIProvider>
+  );
+}
+
+function MapCanvas({ places, selectedId, onSelect, shared = false }: MapViewProps) {
+  const map = useMap();
+  const [band, setBand] = useState<PinVariant>(() => bandFor(DEFAULT_VIEW.zoom + ZOOM_SHIFT));
   const [ready, setReady] = useState(false);
+  // A pan that starts and ends on the same pin still fires a click on it.
+  const dragged = useRef(false);
 
   // Live "you are here": watch the GPS fix and drop the avatar marker at it.
   // Startup DOES ask for location, deliberately: the avatar is a first-class
@@ -211,9 +226,7 @@ export default function MapView({
   // 1. Your location, the first time there is a fix. Never on the shared view —
   //    there, the places ARE the subject and the viewer is incidental.
   useEffect(() => {
-    if (shared || centeredOnMe.current || !ready || !me) return;
-    const map = mapRef.current?.getMap();
-    if (!map) return;
+    if (shared || centeredOnMe.current || !ready || !me || !map) return;
     // Whether anything has framed the map yet decides how we move, not whether.
     // At startup nothing has, so jump — an animation from a default view is
     // motion with no meaning. If the fallback (or a later grant) got there
@@ -222,22 +235,21 @@ export default function MapView({
     const alreadyFramed = viewSet.current;
     viewSet.current = true;
     centeredOnMe.current = true;
-    const target = { center: [me.lng, me.lat] as [number, number], zoom: ME_ZOOM };
-    if (alreadyFramed) map.flyTo({ ...target, duration: 900 });
-    else map.jumpTo(target);
+    if (alreadyFramed) {
+      map.panTo(me); // glides when the target is near, cuts when it is far
+      map.setZoom(ME_ZOOM);
+    } else map.moveCamera({ center: me, zoom: ME_ZOOM });
     setBand(bandFor(ME_ZOOM));
-  }, [ready, me, shared]);
+  }, [ready, me, shared, map]);
 
   // 2. Fallback: fit the saved places — but give the fix a moment to land
   //    first. Records hydrate from localStorage instantly while a GPS fix takes
   //    seconds, so fitting the moment they arrive would beat location to the
   //    view every single time and you would never open on yourself.
   useEffect(() => {
-    if (viewSet.current || !ready || !places.length) return;
+    if (viewSet.current || !ready || !places.length || !map) return;
     const t = window.setTimeout(() => {
       if (viewSet.current) return; // a fix landed inside the grace window
-      const map = mapRef.current?.getMap();
-      if (!map) return;
       // mapGooglePlace falls back to `lat: 0, lng: 0` when Google returns no
       // location, so a single such record drags the bounds to Null Island and
       // opens the map on the Atlantic. Fit to the places that actually have a
@@ -256,102 +268,68 @@ export default function MapView({
       const fit = shared ? largestCity(locatable) : locatable;
       const lngs = fit.map((p) => p.lng);
       const lats = fit.map((p) => p.lat);
-      map.fitBounds(
-        [
-          [Math.min(...lngs), Math.min(...lats)],
-          [Math.max(...lngs), Math.max(...lats)],
-        ],
-        // Bottom padding clears the docked controls; maxZoom stops a single pin
-        // (or a tight cluster) from slamming the camera into the pavement.
-        { padding: { top: 96, bottom: 240, left: 48, right: 48 }, maxZoom: 14, duration: 0 }
+      // Never tighter than zoom 14: a single pin (or a tight cluster) would slam
+      // the camera into the pavement, and fitBounds has no ceiling of its own.
+      // So widen the box to what that zoom shows in the uncovered part of the map.
+      const pad = { top: 96, bottom: 240, left: 48, right: 48 }; // clears the docked controls
+      const box = map.getDiv();
+      const midLat = (Math.min(...lats) + Math.max(...lats)) / 2;
+      const midLng = (Math.min(...lngs) + Math.max(...lngs)) / 2;
+      const degPerPx = 360 / (256 * 2 ** (14 + ZOOM_SHIFT));
+      const halfLng = Math.max(
+        (Math.max(...lngs) - Math.min(...lngs)) / 2,
+        (Math.max(1, box.clientWidth - pad.left - pad.right) * degPerPx) / 2
       );
-      setBand(bandFor(map.getZoom()));
+      const halfLat = Math.max(
+        (Math.max(...lats) - Math.min(...lats)) / 2,
+        (Math.max(1, box.clientHeight - pad.top - pad.bottom) * degPerPx * Math.cos((midLat * Math.PI) / 180)) / 2
+      );
+      map.fitBounds(
+        { west: midLng - halfLng, south: midLat - halfLat, east: midLng + halfLng, north: midLat + halfLat },
+        pad
+      );
     }, shared ? 0 : LOCATION_GRACE_MS);
     return () => window.clearTimeout(t);
-  }, [ready, places, shared]);
+  }, [ready, places, shared, map]);
 
   // Fly to a place when it becomes selected (pin tap or search pick). Bottom
   // padding keeps the pin above the docked sheet.
   useEffect(() => {
     if (!selectedId) return;
     const p = places.find((x) => x.id === selectedId);
-    const map = mapRef.current?.getMap();
     if (!p || !map) return;
-    map.flyTo({
-      center: [p.lng, p.lat],
-      zoom: Math.max(map.getZoom(), 14),
-      speed: 0.9,
-      padding: { top: 0, left: 0, right: 0, bottom: 260 },
-    });
-  }, [selectedId, places]);
-
-  // Tune the map into a distinct CONTENT PLANE that sits ABOVE the shell in
-  // value (land lighter than #0e0f12 shell), with lightened roads and crisp,
-  // legible labels. Gives the 3-plane depth the design system requires.
-  const onLoad = useCallback(() => {
-    const map = mapRef.current?.getMap();
-    if (!map) return;
-    setReady(true);
-
-    const ink = "#55565a"; // neutral gray ink labels
-    const halo = "rgba(247,247,245,0.95)";
-    const LAND = "#f3f3f0"; // neutral off-white (barely warm)
-    const WATER = "#dde5e7"; // soft cool water
-    const BUILDING = "#e9e9e5";
-    const ROAD = "#d4d4ce"; // light neutral streets
-    const ROAD_MINOR = "#e6e6e1";
-
-    for (const layer of map.getStyle().layers ?? []) {
-      const id = layer.id;
-      try {
-        if (layer.type === "background") {
-          map.setPaintProperty(id, "background-color", LAND);
-        } else if (layer.type === "fill") {
-          if (/water/i.test(id)) map.setPaintProperty(id, "fill-color", WATER);
-          else if (/building/i.test(id)) map.setPaintProperty(id, "fill-color", BUILDING);
-          else if (/land|park|wood|grass|cover|use|sand/i.test(id))
-            map.setPaintProperty(id, "fill-color", LAND);
-        } else if (layer.type === "line") {
-          if (/water/i.test(id)) map.setPaintProperty(id, "line-color", WATER);
-          else if (/boundary|admin/i.test(id))
-            map.setPaintProperty(id, "line-color", "rgba(255,255,255,0.07)");
-          else if (/road|transport|street|bridge|tunnel/i.test(id))
-            map.setPaintProperty(id, "line-color", /minor|service|path|link/i.test(id) ? ROAD_MINOR : ROAD);
-        } else if (layer.type === "symbol") {
-          map.setPaintProperty(id, "text-color", ink);
-          map.setPaintProperty(id, "text-halo-color", halo);
-          map.setPaintProperty(id, "text-halo-width", 1.5);
-          map.setPaintProperty(id, "text-halo-blur", 0.1);
-        }
-      } catch {
-        /* layer may lack that paint prop — ignore */
-      }
-    }
-  }, []);
+    map.setZoom(Math.max(map.getZoom() ?? 0, 14 + ZOOM_SHIFT));
+    map.panTo({ lat: p.lat, lng: p.lng });
+    map.panBy(0, 130); // half the docked sheet, so the pin sits above it
+  }, [selectedId, places, map]);
 
   return (
     <Map
-      ref={mapRef}
-      initialViewState={DEFAULT_VIEW}
-      mapStyle={MAP_STYLE}
-      attributionControl={false}
-      onLoad={onLoad}
-      onZoom={(e) => {
-        const b = bandFor(e.viewState.zoom);
+      defaultCenter={{ lat: DEFAULT_VIEW.latitude, lng: DEFAULT_VIEW.longitude }}
+      defaultZoom={DEFAULT_VIEW.zoom + ZOOM_SHIFT}
+      styles={MAP_STYLES}
+      backgroundColor={MAP_BACKGROUND}
+      disableDefaultUI
+      clickableIcons={false} // Google's own POIs must not open cards over ours
+      gestureHandling="greedy" // one finger pans; this is an app, not an embed
+      isFractionalZoomEnabled
+      onBoundsChanged={() => setReady(true)} // first viewport: framing need not wait for tiles
+      onZoomChanged={(e) => {
+        const b = bandFor(e.detail.zoom);
         setBand((prev) => (prev === b ? prev : b)); // no re-render unless the band flips
       }}
       // Zoom goes with the centre: lib/bias.ts drops views too wide to mean
       // anything, which is what stops a two-city fit becoming the search bias.
-      onMoveEnd={(e) =>
-        noteMapCenter(
-          { lat: e.viewState.latitude, lng: e.viewState.longitude },
-          e.viewState.zoom
-        )
-      }
+      onIdle={(e) => {
+        const c = e.map.getCenter();
+        const z = e.map.getZoom();
+        if (c && z != null) noteMapCenter({ lat: c.lat(), lng: c.lng() }, z - ZOOM_SHIFT);
+      }}
       // Touch the map yourself and you own the view: a fix landing a second
       // later must not yank the camera out from under your thumb.
-      onDragStart={() => {
+      onDragstart={() => {
         viewSet.current = true;
+        dragged.current = true;
       }}
       onClick={() => onSelect(null)}
       style={{ position: "absolute", inset: 0 }}
@@ -361,20 +339,23 @@ export default function MapView({
         const active = p.id === selectedId;
         const variant: PinVariant = active ? "full" : band;
         return (
-          <Marker
+          <MapMarker
             key={p.id}
-            longitude={p.lng}
-            latitude={p.lat}
+            lat={p.lat}
+            lng={p.lng}
             anchor={variant === "full" ? "bottom" : "center"}
-            style={{ zIndex: active ? 10 : 1 }}
-            onClick={(e) => {
-              e.originalEvent.stopPropagation();
-              onSelect(p.id);
-            }}
+            zIndex={active ? 10 : 1}
           >
             {/* staggered "lights turning on" reveal */}
             <button
               aria-label={p.name}
+              onPointerDown={() => {
+                dragged.current = false;
+              }}
+              onClick={(e) => {
+                if (e.detail > 0 && dragged.current) return; // detail 0 = keyboard
+                onSelect(p.id);
+              }}
               className="light-on relative block"
               style={{ animationDelay: `${Math.min(i, 12) * 55 + 150}ms` }}
             >
@@ -386,14 +367,14 @@ export default function MapView({
                 variant={variant}
               />
             </button>
-          </Marker>
+          </MapMarker>
         );
       })}
 
       {/* live "you are here" — the avatar at my current GPS fix. Sits above the
           place pins but below a selected one; never intercepts map gestures. */}
       {me && (
-        <Marker longitude={me.lng} latitude={me.lat} anchor="bottom" style={{ zIndex: 5, pointerEvents: "none" }}>
+        <MapMarker lat={me.lat} lng={me.lng} anchor="bottom" zIndex={5} interactive={false}>
           <div className="me-marker light-on" aria-label="You are here">
             <span className="me-pulse" />
             <span className="me-shadow" />
@@ -421,7 +402,7 @@ export default function MapView({
               <img src="/me.png" alt="" className="me-avatar" draggable={false} />
             )}
           </div>
-        </Marker>
+        </MapMarker>
       )}
     </Map>
   );
