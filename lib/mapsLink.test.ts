@@ -54,8 +54,12 @@ describe("resolving a shared Maps link", () => {
   });
 
   it("carries a timeout", async () => {
-    await resolve("https://goo.gl/x");
-    expect(fetched.mock.calls[0]![1]?.signal).toBeInstanceOf(AbortSignal);
+    // A server that never answers, and a clock that runs out at once.
+    const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(AbortSignal.abort());
+    vi.stubGlobal("fetch", (_: string, init: RequestInit) => (init.signal?.aborted ? Promise.reject(new Error("aborted")) : new Promise(() => {})));
+    expect((await (await resolve("https://goo.gl/x")).json()).error).toBe("fetch_failed");
+    expect(timeout.mock.calls[0]![0]).toBeLessThanOrEqual(10_000);
+    timeout.mockRestore();
   });
 
   it("limits one address", async () => {

@@ -127,25 +127,28 @@ async function enrichOnce(placeId: string, googlePlaceId: string) {
     ...(g.area ? { area: g.area } : {}),
     ...(g.city ? { city: g.city } : {}),
     ...(g.summary ? { summary: g.summary } : {}),
-    enrichedAt: new Date().toISOString(),
   });
   // Cover photo: only when Google returns one for this key AND you have no
   // Google photo yet (your own uploads always lead; this is the fallback).
   const p = getPlace(placeId);
   if (g.photoName && p && !p.photos.some((ph) => ph.source === "google")) {
-    await attachGooglePhoto(placeId, g.photoName);
+    // Refused by the photo limit: stay stale, so a later opening asks again
+    // rather than going without a cover until the next refresh.
+    if ((await attachGooglePhoto(placeId, g.photoName)) === "limited") return;
   }
+  if (getPlace(placeId)) updatePlace(placeId, { enrichedAt: new Date().toISOString() });
 }
 
 // Pull the place's first Google photo once, at save time, and store it locally
 // (source:"google"). Fire-and-forget — a miss just means no cover image.
-export async function attachGooglePhoto(placeId: string, photoName: string | null) {
+export async function attachGooglePhoto(placeId: string, photoName: string | null): Promise<"limited" | void> {
   if (!photoName) return;
   try {
     const res = await fetch(
       `/api/places/photo?name=${encodeURIComponent(photoName)}`,
       { headers: ownerHeaders() }
     );
+    if (res.status === 429) return "limited";
     const data = await res.json();
     // Checked again on arrival: another attach may have landed while this one
     // was in flight, and a place gets one Google cover, not two.

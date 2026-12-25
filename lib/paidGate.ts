@@ -11,9 +11,10 @@ import { clientIp, rateLimit, tooMany } from "@/lib/ratelimit";
 const HOUR = 3600;
 const DAY = 86400;
 
-// Public + owner for one Places kind is 225 a day, 6,975 in a 31-day month:
-// under Google's 7,000 free calls for each kind.
-const PLACES = { perIpHour: 60, publicDay: 150, ownerDay: 75 };
+// Public + owner for one Places kind is 218 a day. Google's month turns over at
+// midnight Pacific and these days turn over at midnight UTC, so a 31-day month
+// can touch 32 of them: 6,976, under the 7,000 free calls for each kind.
+const PLACES = { perIpHour: 60, publicDay: 145, ownerDay: 73 };
 
 export const PAID_LIMITS = {
   search: PLACES,

@@ -25,6 +25,9 @@ import { accountSecret, normalizePhone } from "@/lib/account";
 
 const OWNER_KEY = "wheredoigokeerthan.sync.owner"; // sha256(phrase) — the capability token
 const CURSOR_KEY = "wheredoigokeerthan.sync.cursor"; // max updated_at pulled so far
+// A recovery phrase's hash the server has not accepted yet. Until it does, the
+// phrase the person wrote down opens nothing, so every sync tries again first.
+const ALIAS_KEY = "wheredoigokeerthan.sync.pendingAlias";
 const DIRTY_KEY = "wheredoigokeerthan.sync.dirty"; // ids changed locally but not yet pushed
 // One full pull after the photo-handle merge shipped. Earlier clients advanced
 // CURSOR_KEY after discarding remote blobUrls, so an ordinary incremental pull
@@ -311,8 +314,11 @@ async function push(): Promise<void> {
 // its first place, and every sync until then would look like a wrong key.
 async function registerRemote(alias?: string | null): Promise<void> {
   if (!owner) return;
+  if (alias) lsSet(ALIAS_KEY, alias);
+  else lsDel(ALIAS_KEY);
   try {
     await postBatch([], { phone: lsGet(ACCOUNT_KEY), alias });
+    lsDel(ALIAS_KEY);
   } catch {
     /* the next sync registers it — never block connecting on this */
   }
@@ -422,6 +428,11 @@ export async function sync(): Promise<void> {
   running = true;
   setStatus({ state: "syncing", error: null });
   try {
+    const alias = lsGet(ALIAS_KEY);
+    if (alias) {
+      await postBatch([], { phone: lsGet(ACCOUNT_KEY), alias });
+      lsDel(ALIAS_KEY);
+    }
     // Repair first, before a stale dirty record can push its photo array back
     // over the server's Blob handles. The marker lands only after the complete
     // snapshot was applied; a failed request retries on the next sync.
@@ -658,6 +669,7 @@ export function disconnect(): void {
   lsDel(PHOTO_HANDLES_V2_KEY);
   lsDel(PHRASE_KEY);
   lsDel(ACCOUNT_KEY);
+  lsDel(ALIAS_KEY);
   siteOwner = null;
   setStatus({ connected: false, state: "disabled", pending: 0, lost: 0, photosPending: 0, error: null, lastSyncedAt: null });
 }

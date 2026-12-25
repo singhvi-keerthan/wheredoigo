@@ -106,8 +106,8 @@ describe.each(Object.keys(routes) as (keyof typeof routes)[])("%s", (kind) => {
 });
 
 describe("Places budget", () => {
-  it.each(["search", "nearby", "details", "photo"] as const)("%s stays under 7,000 calls in a 31-day month", (k) => {
-    expect((PAID_LIMITS[k].publicDay + PAID_LIMITS[k].ownerDay) * 31).toBeLessThan(7000);
+  it.each(["search", "nearby", "details", "photo"] as const)("%s stays under 7,000 calls in a 31-day month, which touches 32 UTC days", (k) => {
+    expect((PAID_LIMITS[k].publicDay + PAID_LIMITS[k].ownerDay) * 32).toBeLessThan(7000);
   });
 });
 
