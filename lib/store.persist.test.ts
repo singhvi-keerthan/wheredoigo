@@ -491,3 +491,18 @@ it("doesn't report a restored backup it couldn't save", async () => {
   }
   expect(saved()[0].id).toBe(p.id);
 });
+
+it("brings a photo back without undoing edits made after the backup", async () => {
+  idb.available = false;
+  storage.set("wheredoigokeerthan.sync.owner", "a".repeat(64));
+  const store = await freshStore();
+  const p = store.addPlace(base);
+  store.addPhoto(p.id, { source: "mine", scope: "place", visitId: null, dataUrl: "data:image/jpeg;base64,YQ==" });
+  const backup = JSON.stringify(store.exportData());
+  await new Promise((r) => setTimeout(r, 5));
+  await store.removePhoto(p.id, store.getPlace(p.id)!.photos[0].id);
+  store.updatePlace(p.id, { notes: "written later" });
+  await flush();
+  await store.importData(backup);
+  expect(store.getPlace(p.id)).toMatchObject({ notes: "written later", photos: [{ dataUrl: "data:image/jpeg;base64,YQ==" }] });
+});

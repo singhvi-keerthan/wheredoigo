@@ -3,13 +3,13 @@
 import { useEffect, useRef } from "react";
 import Link from "next/link";
 import { X, Images, Store, UtensilsCrossed, MapPinned, Pizza, Download, Upload, ChevronRight, Compass, Layers, LifeBuoy } from "lucide-react";
-import { usePlaces, downloadBackup, importData, photosNotHere } from "@/lib/store";
+import { usePlaces, downloadBackup, photosNotHere } from "@/lib/store";
 import type { TagNamespace } from "@/lib/types";
 import type { BrowseMode } from "./BrowseSheet";
 import { useSheetDrag } from "./useSheetDrag";
 import SyncSection from "./SyncSection";
 import { PoweredBySwiggy } from "./PoweredBySwiggy";
-import { useIsSiteOwner, useSyncStatus } from "@/lib/sync/client";
+import { restoreBackup, useIsSiteOwner, useSyncStatus } from "@/lib/sync/client";
 import SwiggyReconnect from "./SwiggyReconnect";
 
 // The menu — one hub over the map. Top half is Browse (five lenses on the same
@@ -73,11 +73,11 @@ export default function MenuSheet({
     if (!file) return;
     if (!window.confirm(
       connected
-        ? "This replaces the map on this device with the backup. Sync can then bring back places and newer changes from your account. Continue?"
+        ? "This replaces the map on this device with the backup, and Sync then adds back anything newer from your account. Changes that haven’t synced yet will be lost. Continue?"
         : "Importing replaces everything currently on your map. Continue?"
     )) return;
     try {
-      const count = await importData(await file.text());
+      const count = await restoreBackup(await file.text());
       onToast(`Imported ${count} places`);
       onClose();
     } catch (err) {

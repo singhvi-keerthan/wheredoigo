@@ -13,6 +13,7 @@ import type { Place } from "@/lib/types";
 import {
   applyRemotePhoto,
   applyRemotePlaces,
+  importData,
   prepareAccountCopy,
   onLocalChange,
   onPersisted,
@@ -380,6 +381,7 @@ function toRow(p: Place) {
 // mid-session would skip changes that only another tab has seen. Read once at
 // startup, together with the places it describes.
 let position: string | null = null;
+let rereads = 0;
 function savePosition(key: string, revision: string): void {
   if (!ownsStorage(key) || !/^\d+$/.test(revision)) return;
   const stored = lsGet(CURSOR_KEY)?.split(":");
@@ -387,8 +389,31 @@ function savePosition(key: string, revision: string): void {
   lsSet(CURSOR_KEY, `${key}:${revision}`);
 }
 
+// Read the account from the start next time, whatever an answer already on its
+// way says.
+async function readAgain(): Promise<void> {
+  rereads++;
+  position = null;
+  await writeLibrary(() => {
+    if (owner && ownsStorage(owner)) lsDel(CURSOR_KEY);
+  });
+}
+
+// Restores a backup on this device. The backup replaces what was here, so what
+// the account has beyond it must be read again; "changes since last time" would
+// leave those places missing. Forgotten before as well, in case the tab closes
+// halfway.
+export async function restoreBackup(text: string): Promise<number> {
+  await readAgain();
+  const count = await importData(text);
+  await readAgain();
+  void sync();
+  return count;
+}
+
 async function pull(full = false): Promise<boolean> {
   if (!owner || !ownsStorage(owner)) return false;
+  const asked = rereads;
   const pullingOwner = owner;
   const cursor = !full && position?.startsWith(`${pullingOwner}:`) ? position.slice(pullingOwner.length + 1) : null;
   const res = await fetchT(cursor ? `/api/sync?revision=${encodeURIComponent(cursor)}` : "/api/sync", {
@@ -403,7 +428,7 @@ async function pull(full = false): Promise<boolean> {
   // Not past the cursor until the rows are written: a reload before then
   // would otherwise skip them on every later incremental pull.
   if (rows.length || body.photos) await applyRemotePlaces(rows, body.photos);
-  if (stillOurs() && body.cursor !== undefined) {
+  if (stillOurs() && asked === rereads && body.cursor !== undefined) {
     position = `${pullingOwner}:${body.cursor}`;
     const revision = body.cursor;
     await writeLibrary(() => savePosition(pullingOwner, revision));

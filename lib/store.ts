@@ -1050,7 +1050,8 @@ export function downloadBackup(): { places: number; missing: number } {
 }
 
 // A photo deleted while signed in stays deleted under its own id, on every
-// device. One coming back from a backup is therefore added as a new photo.
+// device. One coming back from a backup is therefore added as a new photo, to
+// whichever copy of the place is newer, so it doesn’t undo later edits.
 function bringBackPhotos(places: Place[]): Place[] {
   if (!storedAccount().startsWith("signed-in:")) return places;
   const here = new Set(currentPlaces().flatMap((p) => p.photos.map((ph) => ph.id)));
@@ -1058,17 +1059,19 @@ function bringBackPhotos(places: Place[]): Place[] {
   return places.map((p) => {
     const back = (ph: Photo) => ph.source === "mine" && !!ph.dataUrl && !here.has(ph.id);
     if (!p.photos?.some(back)) return p;
-    return {
-      ...p,
-      updatedAt: editTime(byId.get(p.id) ?? p),
-      photos: p.photos.map((ph) => {
-        if (!back(ph)) return ph;
-        const restored = { ...ph, id: uid(), blobUrl: undefined, blobPending: undefined };
-        delete restored.publicOnMap;
-        delete restored.publicOnMapAt;
-        return restored;
-      }),
-    };
+    const photos = p.photos.map((ph) => {
+      if (!back(ph)) return ph;
+      const restored = { ...ph, id: uid(), blobUrl: undefined, blobPending: undefined };
+      delete restored.publicOnMap;
+      delete restored.publicOnMapAt;
+      return restored;
+    });
+    const now = byId.get(p.id);
+    const updatedAt = editTime(now ?? p);
+    if (!now || now.deletedAt || placeTime(now) <= placeTime(p)) return { ...p, updatedAt, photos };
+    const returned = photos.filter((ph) => !here.has(ph.id) && ph.source === "mine" && !!ph.dataUrl);
+    const visits = p.visits.filter((v) => !now.visits.some((n) => n.id === v.id) && returned.some((ph) => ph.visitId === v.id));
+    return { ...now, updatedAt, visits: [...now.visits, ...visits], photos: [...now.photos, ...returned] };
   });
 }
 

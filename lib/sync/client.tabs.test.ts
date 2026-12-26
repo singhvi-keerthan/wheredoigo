@@ -210,3 +210,32 @@ it("applies server removals even when the device has a newer place edit", async 
   const reloaded = await openTab();
   expect(reloaded.store.getPlace("first")?.photos).toEqual([]);
 });
+
+it("adds back what the account has beyond a restored backup, even past an answer already on its way", async () => {
+  const tab = await openTab();
+  const backup = JSON.stringify(tab.store.exportData());
+  const account = [{ id: "later", data: fixture("later"), updated_at: "2026-06-01T00:00:00.000Z", deleted_at: null }];
+  let hold = false, release = () => {};
+  vi.stubGlobal("fetch", async (url: string) => {
+    const caughtUp = url.includes("revision=");
+    if (hold && caughtUp) {
+      hold = false;
+      await new Promise<void>((r) => { release = r; });
+    }
+    return Response.json({ places: caughtUp ? [] : account, cursor: "12" });
+  });
+  network.onLine = true;
+  await tab.sync();
+  expect(tab.store.getPlace("later")?.id).toBe("later");
+
+  hold = true;
+  const underway = tab.sync();
+  await vi.advanceTimersByTimeAsync(0);
+  await tab.restoreBackup(backup);
+  expect(tab.store.getPlace("later")).toBeFalsy();
+  release();
+  await underway;
+  await vi.runAllTimersAsync();
+  expect(tab.store.getPlace("later")?.id).toBe("later");
+  expect(data.get(prefix + "sync.revision")).toBe(a + ":12");
+});
