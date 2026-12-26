@@ -132,6 +132,12 @@ function editTime(p: Place): string {
   return new Date(Math.max(Date.now(), (Date.parse(placeTime(p)) || 0) + 1)).toISOString();
 }
 
+// For recording where a photo is stored, which nobody typed: just after the copy
+// it was made from, so an edit made meanwhile on another device still wins.
+function justAfter(time: string): string {
+  return new Date((Date.parse(time) || 0) + 1).toISOString();
+}
+
 function mergeStored(places: Place[], stored = storedPlaces()): Place[] {
   const byId = new Map(stored.map((p) => [p.id, p]));
   let changed = false;
@@ -823,7 +829,7 @@ export function applyRemotePlaces(rows: RemotePlaceRow[], removals?: PhotoRemova
     byId.set(row.id, {
       ...row.data,
       id: row.id,
-      updatedAt: unresolved ? editTime({ ...row.data, updatedAt: row.updated_at }) : row.updated_at,
+      updatedAt: unresolved ? justAfter(row.updated_at) : row.updated_at,
       deletedAt: row.deleted_at ?? undefined,
       // The remote list is authoritative when the remote place is newer, but
       // bytes already present on this device are still the cheapest source.
@@ -878,7 +884,7 @@ export async function setPhotoBlobUrl(placeId: string, photoId: string, blobUrl:
     if (!p?.photos.some((ph) => ph.id === photoId && !ph.blobUrl)) return;
     const updated = {
       ...p,
-      updatedAt: editTime(p),
+      updatedAt: justAfter(placeTime(p)),
       photos: p.photos.map((ph) => ph.id === photoId ? { ...ph, blobUrl, blobPending: true } : ph),
     };
     persistAndPublish(places.map((row) => row === p ? updated : row), [placeId], null);
@@ -1066,8 +1072,9 @@ function bringBackPhotos(places: Place[]): Place[] {
   });
 }
 
-// Replaces the current library. Throws with a readable message on bad input.
-export function importData(text: string): number {
+// Replaces the library on this device. Throws with a readable message on bad
+// input, or if the result could not be saved.
+export async function importData(text: string): Promise<number> {
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
@@ -1085,7 +1092,12 @@ export function importData(text: string): number {
   // held, unreadable store (see holdCorrupt).
   if (!canWriteLibrary()) throw new Error("Account changed");
   holdCorrupt = false;
+  // Asked for first: without IndexedDB the write runs, and can fail, at once.
+  const written = whenWritten(persistGen + 1).catch(() => {
+    throw new Error("This device couldn’t save the backup, probably because it’s out of space.");
+  });
   commit(bringBackPhotos(b.places as Place[]), true);
+  await written;
   if (b.tags && typeof b.tags === "object") {
     commitTags({ ...EMPTY_VOCAB, ...(b.tags as Partial<TagVocab>) });
   }

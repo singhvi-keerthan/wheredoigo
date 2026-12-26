@@ -9,7 +9,7 @@ import type { BrowseMode } from "./BrowseSheet";
 import { useSheetDrag } from "./useSheetDrag";
 import SyncSection from "./SyncSection";
 import { PoweredBySwiggy } from "./PoweredBySwiggy";
-import { useIsSiteOwner } from "@/lib/sync/client";
+import { useIsSiteOwner, useSyncStatus } from "@/lib/sync/client";
 import SwiggyReconnect from "./SwiggyReconnect";
 
 // The menu — one hub over the map. Top half is Browse (five lenses on the same
@@ -58,6 +58,7 @@ export default function MenuSheet({
     { mode: "area", icon: <MapPinned size={19} strokeWidth={2} />, label: "Areas", count: areaCount },
   ];
 
+  const { connected } = useSyncStatus();
   const doExport = () => {
     const { places, missing } = downloadBackup();
     onToast(missing
@@ -70,9 +71,13 @@ export default function MenuSheet({
     const file = e.target.files?.[0];
     e.target.value = "";
     if (!file) return;
-    if (!window.confirm("Importing replaces everything currently on your map. Continue?")) return;
+    if (!window.confirm(
+      connected
+        ? "This replaces the map on this device with the backup. Sync can then bring back places and newer changes from your account. Continue?"
+        : "Importing replaces everything currently on your map. Continue?"
+    )) return;
     try {
-      const count = importData(await file.text());
+      const count = await importData(await file.text());
       onToast(`Imported ${count} places`);
       onClose();
     } catch (err) {
@@ -325,6 +330,13 @@ export default function MenuSheet({
           </span>
           <PoweredBySwiggy />
         </div>
+        <a
+          href="/privacy"
+          className="mt-1 inline-flex min-h-[36px] items-center px-1 text-[13px] underline"
+          style={{ color: "var(--text-secondary)" }}
+        >
+          Privacy
+        </a>
 
         <input ref={fileRef} type="file" accept="application/json,.json" hidden onChange={doImport} />
       </div>

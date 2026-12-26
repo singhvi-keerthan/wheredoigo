@@ -119,7 +119,7 @@ function DeleteAccount({ onToast }: { onToast: (m: string) => void }) {
       if (done.deleted) onToast("Account deleted. Your places are still on this device");
       else setMissing(done.missing);
     } catch (e) {
-      onToast(e instanceof DeleteUnavailable ? "Deleting isn’t available right now. Nothing was removed" : "Couldn’t delete the account. Try again");
+      onToast(e instanceof DeleteUnavailable ? "Deleting isn’t available right now. Nothing was removed" : "Couldn’t finish deleting the account. Try again");
     } finally {
       setBusy(false);
     }

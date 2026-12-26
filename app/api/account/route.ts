@@ -48,9 +48,10 @@ export async function DELETE(request: Request) {
     await guess.real();
     await deletePhotos(own);
     await eraseLibrary(own);
-    // Once more for a photo that landed in between. The account is gone by now,
-    // so a failure here is logged and not reported as "nothing was deleted".
-    await deletePhotos(own).catch((err) => logEvent("account", "photo_recheck_failed", { err: String(err).slice(0, 120) }));
+    // Once more for a photo that landed in between. If this keeps failing the
+    // person is asked to try again, and the retry finishes the job: a library
+    // already marked deleted comes back through here.
+    await deletePhotos(own).catch(() => deletePhotos(own));
     logEvent("account", "deleted", { owner: ownerTag(own) });
     return Response.json({ ok: true }, { headers: forgetDevice() });
   } catch (err) {

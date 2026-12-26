@@ -447,7 +447,7 @@ it("brings a deleted visit photo back from a backup with a new, private ID", asy
   const backup = JSON.stringify(store.exportData());
   await store.removePhoto(place.id, deleted.id);
   await flush();
-  store.importData(backup);
+  await store.importData(backup);
   await flush();
   const photos = saved()[0].photos;
   expect(photos.map((ph: { dataUrl: string }) => ph.dataUrl)).toEqual(["kept", "deleted"]);
@@ -457,4 +457,37 @@ it("brings a deleted visit photo back from a backup with a new, private ID", asy
   expect(photos[1]).not.toHaveProperty("publicOnMap");
   expect(photos[1]).not.toHaveProperty("publicOnMapAt");
   expect(store.getPlace(place.id)!.photos[1]).not.toHaveProperty("publicOnMapAt");
+});
+
+it("records where a photo is stored without outranking an edit made elsewhere", async () => {
+  idb.available = false;
+  const store = await freshStore();
+  const p = store.addPlace(base);
+  store.addPhoto(p.id, { source: "mine", scope: "place", visitId: null, dataUrl: "data:image/jpeg;base64,YQ==" });
+  const before = store.getPlace(p.id)!;
+  const elsewhere = new Date(Date.parse(before.updatedAt!) + 5).toISOString();
+  await new Promise((r) => setTimeout(r, 20));
+  await store.setPhotoBlobUrl(p.id, before.photos[0].id, "https://blob.test/photo");
+  expect(store.getPlace(p.id)!.updatedAt! > before.updatedAt!).toBe(true);
+  await store.applyRemotePlaces([{
+    id: p.id, data: { ...before, notes: "from the other phone", photos: [{ ...before.photos[0], dataUrl: "" }] },
+    deleted_at: null, updated_at: elsewhere,
+  }]);
+  expect(store.getPlace(p.id)).toMatchObject({ notes: "from the other phone", photos: [{ blobUrl: "https://blob.test/photo" }] });
+});
+
+it("doesn't report a restored backup it couldn't save", async () => {
+  const store = await freshStore();
+  idb.available = false;
+  const p = store.addPlace(base);
+  const backup = JSON.stringify({ ...store.exportData(), places: [{ ...p, id: "back", name: "From the backup" }] });
+  const quota = vi.spyOn(window.localStorage, "setItem").mockImplementation(() => {
+    throw new DOMException("full", "QuotaExceededError");
+  });
+  try {
+    await expect(store.importData(backup)).rejects.toThrow("couldn’t save the backup");
+  } finally {
+    quota.mockRestore();
+  }
+  expect(saved()[0].id).toBe(p.id);
 });

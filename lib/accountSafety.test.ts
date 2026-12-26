@@ -382,6 +382,32 @@ describe("deleting an account", () => {
     expect(ids(await pull(s, ACCOUNT))).toEqual(["fresh"]);
   });
 
+  it("shows a device that was away everything in an account made again with the same login", async () => {
+    await seedOldVersion();
+    const s = await upgraded();
+    const before = await pull(s, ACCOUNT);
+    await remove(s);
+    await s.sync.POST(req(ACCOUNT, { body: { create: true, places: [place("fresh")] } }));
+    expect(ids(await pull(s, ACCOUNT, `revision=${before.cursor}`))).toEqual(["fresh"]);
+  });
+
+  it("asks for another try when the last photo sweep fails, and the retry finishes it", async () => {
+    await seedOldVersion();
+    const s = await upgraded();
+    const { libraryId } = await import("./loginKeys");
+    let once = true;
+    blobs.onDelete = async () => {
+      if (!once) return;
+      once = false;
+      blobs.paths.add(`${libraryId(ACCOUNT)}/late`);
+      blobs.failing = true;
+    };
+    expect((await remove(s)).status).toBe(500);
+    blobs.failing = false;
+    expect((await remove(s)).status).toBe(200);
+    expect([...blobs.paths]).toEqual([`${SITE}/ph1`]);
+  });
+
   it("refuses a push that was already past the door when the account went", async () => {
     await seedOldVersion();
     await upgraded();

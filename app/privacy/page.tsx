@@ -1,19 +1,9 @@
 import type { Metadata } from "next";
-import { notFound } from "next/navigation";
 
-// DRAFT. Nothing links here, and the live site answers "not found", until
-// Keerthan has approved the wording and answered the lines marked "To confirm".
-// It describes the app as it will be at launch: logins AFTER ACCOUNT_KEY_UPGRADE
-// is on, no Google content saved, place sharing and the Maps import. Check each
-// against the code before publishing, and link this page from the sign-up sheet.
-// Then: set APPROVED to true, remove the draft note, and link it.
-//
 // Every statement below describes what the code does. If one of these changes,
 // change the page with it: lib/loginKeys.ts and lib/sync/db.ts (logins, places),
 // app/api/photo (photos), app/api/decide and lib/askLog.ts (Ask), app/api/places
 // (Google), lib/ratelimit.ts (addresses), app/api/account (deletion).
-const APPROVED = false;
-
 export const metadata: Metadata = {
   title: "Privacy — wheredoigo",
   description: "What this app keeps, where it keeps it, and how to delete it.",
@@ -31,28 +21,10 @@ function Section({ title, children }: { title: string; children: React.ReactNode
   );
 }
 
-function Confirm({ children }: { children: React.ReactNode }) {
-  return (
-    <p
-      className="rounded-[10px] px-3 py-2"
-      style={{ background: "var(--bg-elevated)", border: "1px dashed var(--s-favorite)" }}
-    >
-      <strong style={{ color: "var(--text-primary)" }}>To confirm:</strong> {children}
-    </p>
-  );
-}
-
 export default function PrivacyPage() {
-  if (!APPROVED && process.env.VERCEL_ENV === "production") notFound();
-
   return (
     <main className="h-dvh overflow-y-auto" style={{ background: "var(--bg-base)", color: "var(--text-secondary)" }}>
       <article className="mx-auto max-w-[640px] px-5 pb-[max(4rem,env(safe-area-inset-bottom))] pt-[max(2.5rem,env(safe-area-inset-top))] text-[15px] leading-relaxed">
-        {!APPROVED && (
-          <p className="mb-6 text-[13px] font-semibold" style={{ color: "var(--s-favorite)" }}>
-            Draft, not approved yet
-          </p>
-        )}
         <h1
           className="text-[30px] font-medium leading-tight"
           style={{ fontFamily: "var(--font-display)", color: "var(--text-primary)" }}
@@ -67,8 +39,8 @@ export default function PrivacyPage() {
         <Section title="What you save">
           <p>
             Your browser keeps your places, ratings, spending, visits, notes, tags and photos, and who you went with if
-            you add that. To add a new place, sign in or connect with a Sync phrase. You can restore a backup while
-            signed out. While connected, Sync copies your saved places and photos to our server so you can use them on
+            you add that. To add a new place, sign in or connect with a Sync phrase. It also remembers which kinds of places
+            you swipe yes or no to in the deck, to order new ones. You can restore a backup while signed out. While connected, Sync copies your saved places and photos to our server so you can use them on
             other devices.
           </p>
           <p>
@@ -169,13 +141,13 @@ export default function PrivacyPage() {
             </li>
             <li>
               <strong style={{ color: "var(--text-primary)" }}>Swiggy</strong> supplies the new restaurants in the deck.
-              Our server uses Keerthan’s Swiggy sign-in to send it search words and a location: yours, the map’s, or a
-              default point in Bengaluru. An area you pick can be one of the search words. The app can also send the top card’s restaurant and the same
-              location by itself, to fetch more details. “Find on Swiggy” sends the saved
-              place’s name and position. We log the search words, area, time, number of results or error, and a location
-              rounded to about a kilometre, but not who searched. This log is cleaned up with the Ask one. Restaurant
-              photos can load straight from Swiggy, so it sees your internet address. “Open in Swiggy” takes you to
-              Swiggy.
+              Our server uses Keerthan’s Swiggy sign-in to send it search words and a location: yours, the map’s, the
+              area you asked about, or a default point in Bengaluru. An area you pick can be one of the search words. The
+              app can also send the top card’s restaurant and a location by itself, to fetch more details. “Find on
+              Swiggy” sends the saved place’s name and position. We log the search words, area, time, number of results
+              or error, and your or the map’s location rounded to about a kilometre, but not who searched. This log is
+              cleaned up with the Ask one. Restaurant photos can load straight from Swiggy, so it sees your internet
+              address. “Open in Swiggy” takes you to Swiggy.
             </li>
           </ul>
           <p>
@@ -197,7 +169,9 @@ export default function PrivacyPage() {
           <p>
             To delete your account, open the menu, find Sync, and choose “Delete account”. This removes your places,
             visits, notes, tags, photos and phone number from our server, and your sign-in and recovery phrase stop
-            working. It can’t be undone. Deleting your account leaves any Ask questions and
+            working. It can’t be undone. The app first
+            tries to copy photos that are only on our server to your device. If it can’t, it warns you, and deleting anyway
+            loses them. Deleting your account leaves any Ask questions and
             deck searches in the log until the cleanup removes those more than 30 days old, and request counts until
             theirs.
           </p>
@@ -228,7 +202,7 @@ export default function PrivacyPage() {
             to see, correct or delete what we hold about you, to withdraw your permission, or to complain about how your
             data is handled.
           </p>
-          <Confirm>the date this page starts to apply. It will be the day it goes live.</Confirm>
+          <p>This page applies from 27 December 2026.</p>
         </Section>
       </article>
     </main>

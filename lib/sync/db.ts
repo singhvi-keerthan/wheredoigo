@@ -328,8 +328,14 @@ export async function eraseLibrary(bearer: string): Promise<void> {
 }
 
 // Someone signing up again with a login they had deleted starts a new library.
+// Its change counter starts above anything the old one can have reached: a
+// device that was offline remembers its place in the old count, and would skip
+// every change numbered below it.
 export async function allowAgain(bearer: string): Promise<void> {
-  await db()`delete from deleted_accounts where id = ${libraryId(bearer)}`;
+  await db()`with back as (delete from deleted_accounts where id = ${libraryId(bearer)} returning id)
+    insert into place_change_counters (owner, revision)
+    select id, floor(extract(epoch from clock_timestamp()) * 1000)::bigint from back
+    on conflict (owner) do nothing`;
 }
 
 // Point a recovery phrase's hash at an existing library. Idempotent, and it

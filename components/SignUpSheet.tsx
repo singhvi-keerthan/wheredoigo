@@ -256,7 +256,10 @@ export default function SignUpSheet({
               <AlertTriangle size={13} className="mt-[1px] shrink-0" style={{ color: "oklch(0.75 0.15 85)" }} />
               <span>
                 No code is sent and your number isn’t verified — it names your map, and Keerthan can see that you signed up.
-                Pick a password you’ll remember; we’ll show you a recovery phrase next.
+                Pick a password you’ll remember; we’ll show you a recovery phrase next.{" "}
+                <a href="/privacy" target="_blank" className="underline" style={{ color: "var(--text-primary)" }}>
+                  What we keep
+                </a>
               </span>
             </p>
             <button
