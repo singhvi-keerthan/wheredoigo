@@ -25,9 +25,22 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("resolving a shared Maps link", () => {
+  it("returns the selected place from both long and shortened Maps links", async () => {
+    const exact = "https://www.google.com/maps/search/?api=1&query=Coffee&query_place_id=ChIJ_fixture";
+    hops = { "https://maps.app.goo.gl/exact": exact };
+    for (const url of [exact, "https://maps.app.goo.gl/exact"]) {
+      expect(await (await resolve(url)).json()).toMatchObject({ placeId: "ChIJ_fixture" });
+    }
+  });
+
+  it("reads a Maps path name as one value", async () => {
+    const url = "https://www.google.com/maps/place/Tea%2FCoffee+%26+Cake/@12.9,77.6,17z";
+    expect(await (await resolve(url)).json()).toMatchObject({ name: "Tea/Coffee & Cake", lat: 12.9, lng: 77.6 });
+  });
+
   it("follows Google's own redirects to the place", async () => {
     hops = { "https://maps.app.goo.gl/abc": PLACE };
-    expect(await (await resolve("https://maps.app.goo.gl/abc")).json()).toEqual({ name: "Third Wave", lat: 12.91, lng: 77.61 });
+    expect(await (await resolve("https://maps.app.goo.gl/abc")).json()).toEqual({ name: "Third Wave", lat: 12.91, lng: 77.61, approximate: false });
   });
 
   it.each(["http://169.254.169.254/latest", "https://evil.test/maps/place/x", "http://localhost:3000/", "https://www.google.com:8443/maps"])(

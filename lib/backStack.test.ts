@@ -58,6 +58,53 @@ beforeEach(() => {
 });
 
 describe("backStack", () => {
+  it("opens one surface as another closes without closing the new one", async () => {
+    const { pushBack } = await fresh();
+    const deck = vi.fn(), card = vi.fn(), page = vi.fn();
+    pushBack(deck)();
+    const card$ = pushBack(card);
+    pushBack(page);
+    h.settle();
+    expect([deck, card, page].map((f) => f.mock.calls.length)).toEqual([0, 0, 0]);
+    h.userBack();
+    expect([card, page].map((f) => f.mock.calls.length)).toEqual([0, 1]);
+    card$();
+    h.settle();
+    expect(h.index()).toBe(0);
+  });
+
+  it("restores the base entry at startup", async () => {
+    const { watchBack } = await fresh();
+    const base = { router: "app", wdgDepth: 7 };
+    h.history.pushState(base);
+    h.history.pushState({ ...base, wdgDepth: 1, wdgDocument: "previous" });
+    h.history.pushState({ ...base, wdgDepth: 2, wdgDocument: "previous" });
+    watchBack();
+    h.settle();
+    expect(h.index()).toBe(1);
+    expect(h.history.state).toBe(base);
+  });
+
+  it("ignores overlay depth left behind by a reloaded document", async () => {
+    const { pushBack } = await fresh();
+    h.history.pushState({ wdgDepth: 2, wdgDocument: "previous" });
+    const close = vi.fn();
+    pushBack(close);
+    h.settle();
+    h.userBack();
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(h.index()).toBe(0); // no extra Back through the old entry
+  });
+
+  it("closing a form several steps deep never leaves the page", async () => {
+    const { pushBack } = await fresh();
+    const releases = [1, 2, 3, 4].map(() => pushBack(vi.fn()));
+    h.history.back = ((real) => () => real())(h.history.back);
+    releases.reverse().forEach((r) => r());
+    h.settle();
+    expect(h.index()).toBe(0);
+  });
+
   it("Back closes the topmost surface only", async () => {
     const { pushBack } = await fresh();
     const deck = vi.fn();

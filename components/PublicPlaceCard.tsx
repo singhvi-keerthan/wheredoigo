@@ -1,13 +1,16 @@
 "use client";
 
+import SharePlaceButton from "./SharePlaceButton";
+
 import { useState } from "react";
 import Image from "next/image";
 import { Star, Navigation, X, MapPin, MapPinOff, Play } from "lucide-react";
 import type { Place } from "@/lib/types";
-import { leadPrice, leadRating, stateMeta, directionsUrl, photosSorted, hoursPill, referenceSourceLabel } from "@/lib/format";
+import { leadPrice, leadRating, stateMeta, directionsUrl, photosSorted } from "@/lib/format";
 import { PoweredBySwiggy } from "./PoweredBySwiggy";
 import PlaceGlyph from "./PlaceGlyph";
 import PhotoViewer from "./PhotoViewer";
+import { googlePhoto, GooglePhotoCredit, GooglePlaceInfo, useGooglePlace } from "./GooglePlaceInfo";
 import { useSheetDrag } from "./useSheetDrag";
 
 // The share view's card — PlaceCard with every write removed, and nothing
@@ -26,15 +29,19 @@ export default function PublicPlaceCard({ place, onClose }: { place: Place; onCl
   const meta = stateMeta(place);
   const rating = leadRating(place);
   const price = leadPrice(place);
-  const hours = hoursPill(place);
+  const { google, ready } = useGooglePlace(place.googlePlaceId);
   const photos = photosSorted(place);
+  const referencePhoto = googlePhoto(google);
+  if (referencePhoto) photos.push(referencePhoto);
   const [viewerIndex, setViewerIndex] = useState<number | null>(null);
   const { sheetRef, handleProps } = useSheetDrag(onClose);
+
+  if (!ready) return null;
 
   return (
     <div
       ref={sheetRef}
-      className="animate-rise relative px-4 pb-[max(1rem,env(safe-area-inset-bottom))] pt-2 sm:px-6"
+      className="animate-rise scroll-quiet relative max-h-[92dvh] overflow-y-auto px-4 pb-[max(1rem,env(safe-area-inset-bottom))] pt-2 sm:px-6"
       style={{
         background: "var(--bg-raised)",
         boxShadow: "var(--shadow-sheet)",
@@ -67,14 +74,6 @@ export default function PublicPlaceCard({ place, onClose }: { place: Place; onCl
               style={{ borderRadius: "var(--radius)", border: "1px solid var(--border)", background: "var(--bg-elevated)" }}
             >
               <PlaceGlyph place={place} size={30} strokeWidth={1.9} style={{ color: "var(--text-secondary)" }} />
-              {hours && (
-                <span
-                  className="absolute inset-x-0 bottom-0 truncate px-1 text-center text-[9.5px] font-bold leading-[1.6]"
-                  style={{ background: hours.color, color: "#fff" }}
-                >
-                  {hours.label}
-                </span>
-              )}
             </div>
             <span
               className="inline-flex items-center gap-1.5 px-2 py-[3px] text-[11px] font-bold"
@@ -114,10 +113,13 @@ export default function PublicPlaceCard({ place, onClose }: { place: Place; onCl
                   <Star size={11} strokeWidth={0} fill="currentColor" />
                   {rating.value.toFixed(1)}
                   {/* "you" is Keerthan here, not the reader — this is his card */}
-                  <span style={{ color: "var(--text-tertiary)" }}>{rating.mine ? "keerthan" : referenceSourceLabel(place)}</span>
+                  <span style={{ color: "var(--text-tertiary)" }}>keerthan</span>
                 </span>
               )}
-              <span style={{ color: "var(--text-secondary)" }}>{price.label}</span>
+              {price.mine && <span style={{ color: "var(--text-secondary)" }}>{price.label}</span>}
+              {place.swiggyRating != null && (
+                <span style={{ color: "var(--text-secondary)" }}>Swiggy · ★ {place.swiggyRating.toFixed(1)}</span>
+              )}
             </div>
 
             {place.tags.length > 0 && (
@@ -143,24 +145,27 @@ export default function PublicPlaceCard({ place, onClose }: { place: Place; onCl
         {photos.length > 0 && (
           <div className="flex flex-wrap gap-2 pl-[90px] sm:w-[204px] sm:shrink-0 sm:pl-0 sm:pt-1">
             {photos.map((ph, i) => (
-              <button
-                key={ph.id}
-                onClick={() => setViewerIndex(i)}
-                aria-label="View photo"
-                className="press relative h-[60px] w-[60px] shrink-0 overflow-hidden"
-                style={{ borderRadius: "var(--radius-sm)" }}
-              >
-                {/* Through the optimizer, not a raw <img>: the stored photos are
-                    half a megabyte each, and this is a link people open on
-                    mobile data. Three thumbnails would otherwise cost 1.5MB to
-                    draw at 60px. The full-size original still loads when the
-                    photo is actually opened. */}
-                <Image src={ph.dataUrl} alt="" fill sizes="60px" className="object-cover" />
-              </button>
+              <div key={ph.id} className="shrink-0">
+                <button
+                  onClick={() => setViewerIndex(i)}
+                  aria-label="View photo"
+                  className="press relative h-[60px] w-[60px] shrink-0 overflow-hidden"
+                  style={{ borderRadius: "var(--radius-sm)" }}
+                >
+                  <Image src={ph.dataUrl} alt="" fill unoptimized className="object-cover" />
+                </button>
+                {ph.source === "google" && (
+                  <p className="mt-1 leading-tight" style={{ color: "var(--text-tertiary)" }}>
+                    <GooglePhotoCredit authors={google?.details?.photoAuthors} />
+                  </p>
+                )}
+              </div>
             ))}
           </div>
         )}
       </div>
+
+      <GooglePlaceInfo google={google} className="mt-3.5" />
 
       <div className={`mt-3.5 ${place.reelUrl ? "grid grid-cols-2 gap-2" : ""}`}>
         {place.reelUrl && (
@@ -177,20 +182,23 @@ export default function PublicPlaceCard({ place, onClose }: { place: Place; onCl
             Watch reel
           </a>
         )}
-        <a
-          href={directionsUrl(place)}
-          target="_blank"
-          rel="noreferrer"
-          className="press flex items-center justify-center gap-2 py-3 text-[14px] font-bold"
-          style={{ background: "oklch(0.97 0 0)", color: "oklch(0.16 0.006 260)", borderRadius: "var(--radius-chip)" }}
-        >
-          <Navigation size={15} strokeWidth={2.5} fill="currentColor" />
-          Directions
-        </a>
+        <div className="flex items-center gap-2">
+          <a
+            href={directionsUrl(place)}
+            target="_blank"
+            rel="noreferrer"
+            className="press flex flex-1 items-center justify-center gap-2 py-3 text-[14px] font-bold"
+            style={{ background: "oklch(0.97 0 0)", color: "oklch(0.16 0.006 260)", borderRadius: "var(--radius-chip)" }}
+          >
+            <Navigation size={15} strokeWidth={2.5} fill="currentColor" />
+            Directions
+          </a>
+          <SharePlaceButton key={place.id} place={place} publicMap />
+        </div>
       </div>
 
       {viewerIndex !== null && (
-        <PhotoViewer photos={photos} startIndex={viewerIndex} onClose={() => setViewerIndex(null)} />
+        <PhotoViewer googleAuthors={google?.details?.photoAuthors} photos={photos} startIndex={viewerIndex} onClose={() => setViewerIndex(null)} />
       )}
     </div>
   );

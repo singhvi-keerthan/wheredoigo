@@ -361,9 +361,10 @@ function rankSaved(
   places: Place[],
   query: DecideQuery,
   seed: number,
-  anchor: DeckAnchor | undefined
+  anchor: DeckAnchor | undefined,
+  openPlaceIds?: ReadonlySet<string>
 ): Extract<DeckCard, { kind: "saved" }>[] {
-  return rankPlaces(places, query, seed, { varietyWeight: 0 })
+  return rankPlaces(places, query, seed, { varietyWeight: 0, openPlaceIds })
     .map((r) => {
       const approx = r.place.approxLocation === true;
       const measured = anchor ? distanceKm(anchor, r.place) : undefined;
@@ -420,6 +421,7 @@ export function buildDeck(opts: {
   swiggy: SwiggyRestaurant[];
   seed: number;
   seen: Set<string>;
+  openPlaceIds?: ReadonlySet<string>;
   newMemory?: NewSwipeMemory;
   anchor?: DeckAnchor;
   // The concept terms Swiggy was actually searched for (the plan's terms that
@@ -436,7 +438,7 @@ export function buildDeck(opts: {
   const unseen = (c: DeckCard) => !seen.has(c.key);
 
   const savedCards: DeckCard[] =
-    source === "new" ? [] : rankSaved(places, query, seed, anchor).filter(unseen);
+    source === "new" ? [] : rankSaved(places, query, seed, anchor, opts.openPlaceIds).filter(unseen);
 
   // Search order survives only as the tie-break (the sort is stable). A row
   // Swiggy sent without a readable distance is charged the pool's median: on a
@@ -453,7 +455,8 @@ export function buildDeck(opts: {
   // partial ones follow, as the explicitly weaker fallback, each saying what
   // it did not confirm. On a browse there is nothing to cover.
   const newCards: DeckCard[] =
-    source === "saved"
+    // Swiggy gives no opening hours, so none of these can be shown as open.
+    source === "saved" || query.openNow
       ? []
       : swiggy
           .filter((r) => !alreadySaved(r, places) && newMatches(r, query))

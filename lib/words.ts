@@ -1,3 +1,9 @@
+import type { Place } from "./types";
+
+export function visitNoteTexts(place: Place): string[] {
+  return (place.visits ?? []).flatMap((visit) => typeof visit?.notes === "string" ? [visit.notes.toLowerCase()] : []);
+}
+
 // Whole-word matching against free text. One implementation, because two
 // places need it and they must agree: the fallback parser reads the user's
 // SENTENCE for vocabulary words (lib/decide-fallback.ts), and the facet layer

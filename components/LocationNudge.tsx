@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
 import { Navigation, X, Settings } from "lucide-react";
 import { getGeoStatus, subscribeGeoStatus, requestLocation, type GeoStatus } from "@/lib/bias";
 import { useSheetDrag } from "./useSheetDrag";
@@ -36,12 +36,12 @@ const SNOOZE_MS = 5 * 60_000;
 const GRACE_MS = 6_000;
 
 function useGeoStatus(): GeoStatus {
-  return useSyncExternalStore(subscribeGeoStatus, getGeoStatus, () => "locating" as GeoStatus);
+  return useSyncExternalStore(subscribeGeoStatus, getGeoStatus, () => "idle" as GeoStatus);
 }
 
-export default function LocationNudge() {
+export default function LocationNudge({ children }: { children?: ReactNode }) {
   const status = useGeoStatus();
-  const [snoozedUntil, setSnoozedUntil] = useState(0);
+  const [snoozed, setSnoozed] = useState(false);
   const [graceOver, setGraceOver] = useState(false);
   const [explain, setExplain] = useState(false);
   const { sheetRef, handleProps } = useSheetDrag(() => setExplain(false));
@@ -61,10 +61,14 @@ export default function LocationNudge() {
   // "locating" is not a problem worth reporting until it has gone on too long —
   // that is what the grace period decides.
   const broken = status === "denied" || status === "unavailable" || (status === "locating" && graceOver);
-  // eslint-disable-next-line react-hooks/purity -- the snooze is checked against the clock on each render
-  const show = broken && Date.now() >= snoozedUntil;
+  useEffect(() => {
+    if (!snoozed) return;
+    const timer = setTimeout(() => setSnoozed(false), SNOOZE_MS);
+    return () => clearTimeout(timer);
+  }, [snoozed]);
+  const show = broken && !snoozed;
 
-  if (!show && !explain) return null;
+  if (!show && !explain) return children ?? null;
 
   const denied = status === "denied";
   const line = denied
@@ -104,7 +108,7 @@ export default function LocationNudge() {
               {denied ? "How to fix" : "Retry"}
             </button>
             <button
-              onClick={() => setSnoozedUntil(Date.now() + SNOOZE_MS)}
+              onClick={() => setSnoozed(true)}
               aria-label="Hide for now"
               className="press grid h-6 w-6 shrink-0 place-items-center rounded-full"
               style={{ background: "rgba(255,255,255,0.1)", color: "oklch(0.8 0.01 260)" }}

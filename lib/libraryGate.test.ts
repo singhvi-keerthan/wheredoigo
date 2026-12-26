@@ -4,21 +4,23 @@ import { fake, resetFake } from "./fakeNeon.testutil";
 // Who may store things, and how many new libraries one address may open.
 vi.mock("@neondatabase/serverless", () => import("./fakeNeon.testutil"));
 const put = vi.fn(async () => ({ url: "https://x.blob.vercel-storage.com/y" }));
-vi.mock("@vercel/blob", () => ({ put: () => put() }));
+vi.mock("@vercel/blob", () => ({ put: () => put(), del: async () => {} }));
 const known = new Set<string>();
 const registerOwner = vi.fn(async (o: string) => void known.add(o));
 vi.mock("@/lib/sync/db", () => ({
   syncConfigured: true,
   ensureSchema: async () => {},
-  ownerExists: async (o: string) => {
+  openLibrary: async (o: string) => {
     if (fake.down) throw new Error("database unavailable");
-    return known.has(o);
+    return { id: o, bearer: o, exists: known.has(o), deleted: false };
   },
-  registerOwner: (o: string) => registerOwner(o),
+  registerOwner: (o: { id: string }) => registerOwner(o.id),
   registerAlias: async () => {},
   resolveAlias: async () => null,
   pullPlaces: async () => [],
   pullTags: async () => [],
+  photoRetired: async () => false,
+  accountForUploadedPhoto: async () => true,
   pushPlaces: async () => {},
   pushTags: async () => {},
   existingIds: async () => new Set(),
@@ -29,7 +31,8 @@ vi.stubEnv("SYNC_DATABASE_URL", "postgres://test");
 vi.stubEnv("BLOB_READ_WRITE_TOKEN", "t");
 const photo = await import("@/app/api/photo/route");
 const sync = await import("@/app/api/sync/route");
-const { rateLimit, chargeMiss } = await import("./ratelimit");
+const { rateLimit } = await import("./ratelimit");
+const { reserveGuess } = await import("./keyGuess");
 
 const key = (n: number) => n.toString(16).padStart(64, "0");
 const req = (owner: string, body?: unknown) =>
@@ -65,7 +68,7 @@ describe("photo upload", () => {
   it("stores nothing when it cannot check", async () => {
     known.add(key(1));
     fake.down = true;
-    expect((await photo.POST(req(key(1), image))).status).toBe(500);
+    expect((await photo.POST(req(key(1), image))).status).toBe(503);
     expect(put).not.toHaveBeenCalled();
   });
 });
@@ -80,10 +83,9 @@ describe("new libraries", () => {
 });
 
 describe("the limiter with no database", () => {
-  it("refuses guesses and strict budgets, and lets ordinary ones through", async () => {
+  it("refuses requests when the counter is unavailable", async () => {
     fake.down = true;
-    expect((await chargeMiss(req(key(9)))).ok).toBe(false);
-    expect((await rateLimit("b", 5, 60, { strict: true })).ok).toBe(false);
-    expect((await rateLimit("b", 5, 60)).ok).toBe(true);
+    expect((await reserveGuess(req(key(9)), key(9))).ok).toBe(false);
+    expect((await rateLimit("b", 5, 60)).ok).toBe(false);
   });
 });

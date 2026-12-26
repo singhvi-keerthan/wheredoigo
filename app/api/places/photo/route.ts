@@ -1,10 +1,8 @@
 import { crossOrigin, forbidden } from "@/lib/api-guard";
+import { noteFailure, serviceFault } from "@/lib/health";
 import { paidGate, PHOTO_NAME_RE } from "@/lib/paidGate";
 
-// Place Photo media (New) — fetches ONE photo for a place at save time and
-// returns it as a data URL the client stores locally. This is the only metered
-// Photos call; a saved place never re-fetches (enrich-once), so usage ≈ number
-// of places added per month — far under the free bucket.
+// Place Photo media for the open place, kept in browser memory.
 export async function GET(request: Request) {
   if (crossOrigin(request)) return forbidden();
   const key = process.env.GOOGLE_PLACES_API_KEY;
@@ -21,16 +19,18 @@ export async function GET(request: Request) {
   try {
     const res = await fetch(
       `https://places.googleapis.com/v1/${name}/media?maxWidthPx=800`,
-      { headers: { "X-Goog-Api-Key": key } }
+      { cache: "no-store", signal: AbortSignal.timeout(12000), headers: { "X-Goog-Api-Key": key } }
     );
     if (!res.ok) {
       console.error("[places] photo failed", res.status);
+      if (serviceFault(res.status)) await noteFailure("google");
       return Response.json({ error: "photo_error" }, { status: 200 });
     }
     const type = res.headers.get("content-type") ?? "image/jpeg";
     const buf = Buffer.from(await res.arrayBuffer());
-    return Response.json({ dataUrl: `data:${type};base64,${buf.toString("base64")}` });
+    return Response.json({ dataUrl: `data:${type};base64,${buf.toString("base64")}` }, { headers: { "Cache-Control": "no-store" } });
   } catch {
+    await noteFailure("google");
     return Response.json({ error: "fetch_failed" }, { status: 200 });
   }
 }

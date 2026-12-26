@@ -1,6 +1,6 @@
 import type { Place, TagNamespace } from "./types";
 import { tagsFromGoogleTypes } from "./googleTags";
-import { hasWordUnless } from "./words";
+import { hasWordUnless, visitNoteTexts } from "./words";
 
 // ---------------------------------------------------------------------------
 // What do we actually KNOW about a place?
@@ -29,16 +29,16 @@ import { hasWordUnless } from "./words";
 //   1. the tags on the record (the user's own, plus whatever was derived at save)
 //   2. tags re-derived from Google's raw `types` (covers records saved before a
 //      mapping existed — backfill without a migration)
-//   3. the place's own words: its name, Google's editorial summary, your notes
+//   3. the place's own words: its name and your notes
 //
 // Only 1 and 2 can produce `false`. Text can say "this IS cozy"; it cannot say
-// "this is NOT rooftop", because a summary that doesn't mention the roof is
+// "this is NOT rooftop", because a note that doesn't mention the roof is
 // silent, not negative.
 // ---------------------------------------------------------------------------
 
 export type Verdict = true | false | null;
 
-// Words that would appear in a place's NAME, Google's summary, or your notes if
+// Words that would appear in a place's name or in your notes if
 // it carried this tag value. Deliberately concrete: a phrase earns its place
 // only if seeing it really does imply the value.
 //
@@ -129,7 +129,7 @@ const PHRASES: Record<TagNamespace, Record<string, readonly string[]>> = {
 };
 
 // Words in the table above that are also the tail of an unrelated compound.
-// Without these, a cafe whose summary mentions "a salad bar" was a CONFIDENT
+// Without these, a cafe whose note mentions "a salad bar" was a CONFIDENT
 // match for an ask about bars, and a listing that mentions "car park" claimed
 // to be a park. Keyed by the phrase, not the value, because it is the phrase
 // that is ambiguous.
@@ -142,12 +142,9 @@ const CANCELLING_PREFIXES: Record<string, readonly string[]> = {
 
 const norm = (s: string) => s.toLowerCase();
 
-// One lowercase haystack per place, built from everything it says about itself.
-// Google's editorial summary is the richest of the three and the only one that
-// is there without anyone typing it, which is exactly why vibe and occasion —
-// the two namespaces nothing else can fill — lean on it.
+// The place name and your notes can supply evidence beyond the tags.
 function textOf(p: Place): string {
-  return norm(`${p.name} ${p.summary ?? ""} ${p.notes ?? ""}`);
+  return norm(`${p.name} ${p.notes ?? ""}`);
 }
 
 // Every tag value the record carries for a namespace, including the ones
@@ -182,8 +179,8 @@ export function matchedValue(
   const known = knownValues(p, ns);
   const tagged = wanted.find((w) => known.has(w));
   if (tagged) return tagged;
-  const hay = textOf(p);
-  return wanted.find((w) => textSays(hay, ns, w)) ?? null;
+  const texts = [textOf(p), ...visitNoteTexts(p)];
+  return wanted.find((w) => texts.some((text) => textSays(text, ns, w))) ?? null;
 }
 
 // The verdict for one namespace against the values an ask named.

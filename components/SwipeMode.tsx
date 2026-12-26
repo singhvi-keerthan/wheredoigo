@@ -7,20 +7,24 @@ import {
   searchDineout,
   getDineoutDetails,
   startSwiggyRenew,
+  swiggyBusyFor,
   FALLBACK_COORDS,
   type SwiggyRestaurant,
   type SwiggyError,
   type UserCoords,
 } from "@/lib/swiggyClient";
+import { useIsSiteOwner } from "@/lib/sync/client";
 import { biasContext, searchBias, subscribeGeoStatus } from "@/lib/bias";
 import { searchPlaces, geocodeArea } from "@/lib/places";
+import { openPlaceIds } from "@/lib/openNow";
+import type { DecideQuery } from "@/lib/decide";
+import { useOpenNow } from "./useOpenNow";
 import { buildDeck, nearbyArea, refreshSavedCardPhotos, type DeckCard, type DeckSource } from "@/lib/deck";
 import { coverSettled, coverUrl, warmCover } from "@/lib/covers";
 import { bumpSkip, resetSkip, decSkip, peekSkip, setSkip } from "@/lib/skips";
 import { readNewSwipeMemory, recordNewSwipe, undoNewSwipe, type SwipeDir, type NewSwipeMemory } from "@/lib/swipeMemory";
 import { BENGALURU_AREA_OPTIONS } from "@/lib/areas";
 import SwipeCard from "./SwipeCard";
-import NewCardDetail from "./NewCardDetail";
 import { useCardSwipe, DY_DAMP } from "./useCardSwipe";
 import LensPanel, { SourceSwitch, useLens } from "./LensPanel";
 import PicksSheet from "./PicksSheet";
@@ -129,7 +133,7 @@ const nameCarries = (a: string, b: string) => {
 // so a saved Swiggy find has no position of its own. Google does know it: one
 // Text Search on "<name>, <area>" returns coordinates AND a placeId — which
 // also upgrades the record off the null googlePlaceId the Swiggy path used to
-// store, so it enriches and re-photos like any place added any other way.
+// store, so its details can load when opened.
 //
 // Deliberately fire-and-forget and AFTER the place exists: a swipe must never
 // wait on a network call. The place is stored at your own position and the pin
@@ -189,14 +193,12 @@ function saveNew(r: SwiggyRestaurant, seed: UserCoords): string {
     approxLocation: r.lat == null || r.lng == null,
     status: "watchlist",
     myRating: null,
-    googleRating: r.rating,
+    swiggyRating: r.rating,
     myBudgetPerPerson: null,
-    googlePriceLevel: null,
     notes: "",
     tags: r.cuisines.map((c) => ({ namespace: "cuisine" as const, value: c })),
     source: "swiggy",
     swiggyId: r.id,
-    enrichedAt: null,
   });
   // Fire-and-forget, but never unhandled: updatePlace writes to localStorage,
   // which throws on a full or read-only store.
@@ -218,6 +220,7 @@ export default function SwipeMode({
   entrance = "deal",
   mastheadBottom,
   closing,
+  onModalChange,
   onRequestClose,
   onClosed,
   onOpenSaved,
@@ -232,6 +235,7 @@ export default function SwipeMode({
   // device. Not a layout constant — a reading.
   mastheadBottom: number;
   closing: boolean; // AppShell has asked us to leave — play the outro
+  onModalChange: (open: boolean) => void;
   onRequestClose: () => void; // Escape, from in here
   onClosed: () => void; // outro finished; safe to unmount
   onOpenSaved: (id: string) => void; // the escape hatch — full place screen
@@ -241,6 +245,8 @@ export default function SwipeMode({
   const { source, query, area, searchPlan } = lens;
   const areaCenter = query.areaCenter;
   const [lensOpen, setLensOpen] = useState(false);
+  const hours = useOpenNow();
+  const { checked: checkedHours, now: checkedAt } = hours;
   // The yeses — where a right swipe leads (lib/picks.ts). Kept across lens
   // changes and reloads; the header counts them, the sheet lists them, and the
   // end of the deck offers them before "Start over".
@@ -264,7 +270,7 @@ export default function SwipeMode({
   // the doors teach the deck rather than guard it.
   const [doors, setDoors] = useState<"closed" | "doors" | "form">(() => (askOnOpen() ? "doors" : "closed"));
   const [dontAsk, setDontAsk] = useState(false);
-  const covered = doors !== "closed" || lensOpen || picksOpen;
+
   const leaveDoors = () => {
     if (dontAsk) setAskOnOpen(false);
     setDoors("closed");
@@ -297,6 +303,7 @@ export default function SwipeMode({
   // commit) checks it before moving: a deck rebuilt meanwhile owns its own
   // position, and a late advance must not eat its first card.
   const runGen = useRef(0);
+  const pile = useRef(0); // moves on only when the deck in hand is replaced
   // True while the booking sheet's Add is waiting on the next card's cover. A
   // swipe has `exiting` to hold the deck still for its own wait; this is the
   // same hold for the add, which has no fly-out to hang it on.
@@ -311,8 +318,19 @@ export default function SwipeMode({
   const [swiggy, setSwiggy] = useState<SwiggyRestaurant[]>([]);
   const [newDetails, setNewDetails] = useState<Record<string, SwiggyRestaurant>>({});
   const detailRequested = useRef<Set<string>>(new Set());
-  const [loadingNew, setLoadingNew] = useState(false);
+  // Which search the results in `swiggy` answer. Anything else is still loading.
+  const [answered, setAnswered] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0); // "Try again" starts a fresh search and deal
+  const siteOwner = useIsSiteOwner();
   const [newError, setNewError] = useState<SwiggyError | null>(null);
+  const retrySeconds = newError === "swiggy_busy" ? swiggyBusyFor() : 0;
+  const retryMinutes = Math.ceil(retrySeconds / 60);
+  const [, countDown] = useState(0);
+  useEffect(() => {
+    if (retrySeconds <= 0) return;
+    const t = setTimeout(() => countDown((n) => n + 1), 1000);
+    return () => clearTimeout(t);
+  });
   // Walking to Swiggy's consent page (phone + OTP). Stays true through the
   // navigation away; reset only if starting the renewal itself failed.
   const [reconnecting, setReconnecting] = useState(false);
@@ -358,9 +376,24 @@ export default function SwipeMode({
   }, [anchor]);
 
   const [exiting, setExiting] = useState<{ dir: "left" | "right"; key: string } | null>(null);
-  const [detailNew, setDetailNew] = useState<SwiggyRestaurant | null>(null);
   // 3rd-skip escalation: the saved card to offer a permanent hide for.
   const [confirmHide, setConfirmHide] = useState<Extract<DeckCard, { kind: "saved" }> | null>(null);
+  const sheetOpen = lensOpen || picksOpen || !!confirmHide || doors === "form";
+  const covered = doors !== "closed" || sheetOpen;
+  useEffect(() => {
+    if (doors === "form") return pushBack(() => setDoors("doors"));
+  }, [doors]);
+  // "Not now" — reset the count so it takes three fresh skips to ask again.
+  const keepAround = useCallback(() => {
+    if (!confirmHide) return;
+    resetSkip(confirmHide.place.id);
+    setConfirmHide(null);
+  }, [confirmHide]);
+
+  useEffect(() => {
+    if (confirmHide) return pushBack(keepAround);
+  }, [confirmHide, keepAround]);
+
 
   // ---- the opening beat's state -----------------------------------------
   const [dealing, setDealing] = useState(true);
@@ -369,6 +402,10 @@ export default function SwipeMode({
   // "deal", and a live read would re-arm mode-in and flash the screen a second
   // after you arrived. `firstRun` is the other half — only the first run of the
   // deck came out of the flash; a lens change or a reshuffle is just a rebuild.
+  useEffect(() => {
+    onModalChange(sheetOpen);
+    return () => onModalChange(false);
+  }, [onModalChange, sheetOpen]);
   const [entryKind] = useState(entrance);
   const [firstRun, setFirstRun] = useState(true);
   const [phase, setPhase] = useState<Phase>("deal");
@@ -416,7 +453,7 @@ export default function SwipeMode({
   // one. Sending it makes the concept searches run where the ask pointed
   // instead of where the phone is, which is the difference between "rooftop"
   // returning 1 Indiranagar result and returning 4. `coords` still travels
-  // as the user's own position, because slots and booking need that pair
+  // as the user's own position, because Swiggy needs that pair
   // unchanged.
   const planKey = JSON.stringify(searchPlan);
   // The locality a bare deck browses: the one your nearest saved pins stand in,
@@ -426,15 +463,25 @@ export default function SwipeMode({
   // neighbourhood. Empty when the lens names a term or an area, or when no
   // position exists yet; a fix that lands before the first touch changes it at
   // most once, which is the one extra search it can cost.
-  const browseArea =
+  const nearArea =
     !area && searchPlan.terms.length === 0 && anchor
       ? (nearbyArea(places, anchor.coords) ?? "")
       : "";
+  const queryKey = JSON.stringify(query);
+  const runKey = `${source}|${queryKey}|${seed}|${attempt}|${query.openNow ? checkedAt : ""}`;
+  // Held once you've started swiping: a place you just added can shift which
+  // locality is nearest, and that must not refetch the pile in your hand.
+  const [landedRun, setLandedRun] = useState<string | null>(null);
+  const [landedArea, setLandedArea] = useState<string | null>(null);
+  const browseArea = undo.length > 0 && landedRun === runKey && landedArea !== null ? landedArea : nearArea;
+  const searchKey = source === "saved" || query.openNow
+    ? null
+    : JSON.stringify([planKey, area, areaCenter, coords.lat, coords.lng, browseArea, attempt]);
+  const loadingNew = searchKey !== null && answered !== searchKey;
   useEffect(() => {
-    if (source === "saved") return; // buildDeck ignores swiggy for "saved"
+    if (searchKey === null) return;
     let cancelled = false;
     const run = async () => {
-      setLoadingNew(true);
       const plan = JSON.parse(planKey) as { terms: string[]; facets?: string[]; unsupported?: string[] };
       // Dineout has no term for what was asked — a museum is not in the
       // catalogue — so there is nothing true to search. No call; the empty
@@ -445,7 +492,7 @@ export default function SwipeMode({
         setSearchedTerms([]);
         setSearchedConcepts([]);
         setSearchedFacets([]);
-        setLoadingNew(false);
+        setAnswered(searchKey);
         return;
       }
       const { results, error, searched, attempted } = await searchDineout({
@@ -467,14 +514,16 @@ export default function SwipeMode({
         setSearchedConcepts(attempted.filter((t) => concept.has(t.toLowerCase())));
         const facet = new Set((plan.facets ?? []).map((t) => t.toLowerCase()));
         setSearchedFacets(attempted.filter((t) => facet.has(t.toLowerCase())));
-        setLoadingNew(false);
+        setAnswered(searchKey);
       }
     };
     run();
     return () => {
       cancelled = true;
     };
-  }, [source, planKey, area, areaCenter, coords, browseArea]);
+    // searchKey is every input above, by value.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchKey]);
 
   // Rebuild the ordered deck when the lens changes (results / seed). The lens
   // itself is frozen at launch, so in practice this is the Swiggy fetch landing
@@ -488,8 +537,31 @@ export default function SwipeMode({
   // lens change, a reshuffle, or the next session. If you ever want it to bite
   // sooner, add it as a dep AND stop resetting pos/undo, or it will also throw
   // away the user's position on every swipe.
-  const queryKey = JSON.stringify(query);
-  const runKey = `${source}|${queryKey}|${seed}`;
+  const checkLensHours = (next: DecideQuery) => {
+    if (!next.openNow) {
+      hours.check(null);
+      return;
+    }
+    const candidates = buildDeck({
+      source: "saved", places, query: { ...next, openNow: false }, swiggy: [], seed,
+      seen: seenRef.current,
+      anchor: anchor ? { ...anchor.coords, source: anchor.source } : undefined,
+    });
+    hours.check(candidates.flatMap((card) => card.kind === "saved" ? [card.place] : []));
+  };
+  // Dropping a filter or starting over brings back places whose hours were never
+  // checked, so with Open now on they're checked again.
+  const recheckHours = useRef(false);
+  const hoursKey = useRef("");
+  useEffect(() => {
+    const key = `${queryKey}|${seed}`;
+    const changed = hoursKey.current !== key;
+    hoursKey.current = key;
+    if (!recheckHours.current) return;
+    recheckHours.current = false;
+    if (changed && query.openNow) checkLensHours(query);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [queryKey, seed, source]);
   // A deck lands only with its top card's picture in hand (lib/covers.ts). A
   // new run holds visibly — the stage stays on "Finding places…", there is
   // nothing true to show yet. A rebuild inside a run (the GPS fix that
@@ -500,12 +572,21 @@ export default function SwipeMode({
   const [landing, setLanding] = useState(false);
   const dealtRun = useRef<string | null>(null);
   useEffect(() => {
+    // Never dealt from the last search's results: the right ones would then
+    // arrive as a late change to a pile already in hand, and be dropped.
+    if (loadingNew) return;
+    // A pile already in hand stays.
+    if (dealtRun.current === runKey && touchedRef.current) {
+      setLanding(false); // another deck may have been waiting on its picture
+      return;
+    }
     runGen.current += 1;
     const gen = runGen.current;
     const built = buildDeck({
       source,
       places: placesRef.current,
       query,
+      openPlaceIds: openPlaceIds(checkedHours ?? [], placesRef.current, checkedAt),
       swiggy,
       seed,
       seen: seenRef.current,
@@ -515,9 +596,13 @@ export default function SwipeMode({
       facets: searchedFacets,
     });
     const quiet = dealtRun.current === runKey;
+    let dropped = false; // you moved to another deck before this one landed
     const land = () => {
-      if (quiet && touchedRef.current) return;
+      if (dropped || (quiet && touchedRef.current)) return;
       dealtRun.current = runKey;
+      pile.current += 1;
+      setLandedRun(runKey);
+      setLandedArea(browseArea);
       setDeck(built);
       setPos(0);
       setUndo([]);
@@ -533,8 +618,11 @@ export default function SwipeMode({
     void warmCover(cover).then(() => {
       if (runGen.current === gen) land();
     });
+    return () => {
+      dropped = true;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [source, queryKey, swiggy, seed, anchor, searchedConcepts, searchedFacets]);
+  }, [source, queryKey, swiggy, seed, attempt, loadingNew, anchor, searchedConcepts, searchedFacets, checkedHours, checkedAt]);
 
   // The localities the Area filter can offer. New discovery cannot derive this
   // only from the current Swiggy page, because that page is small and area is
@@ -599,7 +687,6 @@ export default function SwipeMode({
         return;
       }
       setNewDetails((prev) => (prev[currentNew.id] ? prev : { ...prev, [currentNew.id]: restaurant }));
-      setDetailNew((open) => (open?.id === currentNew.id ? restaurant : open));
     });
     return () => {
       cancelled = true;
@@ -658,8 +745,9 @@ export default function SwipeMode({
       }
     }
     setUndo((u) => [...u, entry]);
+    seenRef.current.add(card.key); // now, so switching decks mid-swipe can't deal it again
     setExiting({ dir, key: card.key });
-    const gen = runGen.current;
+    const inHand = pile.current;
     const behind = behindCover();
     // No drag reset needed here: useCardSwipe clears its own state before it
     // calls onCommit, and the keyboard/button paths never had a drag.
@@ -668,8 +756,7 @@ export default function SwipeMode({
       // bounded, see lib/covers.ts. It has been warming since it entered the
       // stack, so this is normally already settled.
       void warmCover(behind).then(() => {
-        seenRef.current.add(card.key);
-        if (runGen.current !== gen) return;
+        if (pile.current !== inHand) return;
         setPos((p) => p + 1);
         setExiting(null);
         if (prompt && card.kind === "saved") setConfirmHide(card);
@@ -701,40 +788,6 @@ export default function SwipeMode({
     setConfirmHide(null);
   };
 
-  // "Not now" — reset the count so it takes three fresh skips to ask again.
-  const keepAround = () => {
-    if (!confirmHide) return;
-    resetSkip(confirmHide.place.id);
-    setConfirmHide(null);
-  };
-
-  // Add from the booking sheet — same effect as a right swipe, minus the
-  // fly-out (the sheet already covers the card), then close.
-  const addFromDetail = () => {
-    if (current?.kind !== "new") {
-      setDetailNew(null);
-      return;
-    }
-    if (exiting || advancing.current) return; // a decision is already in flight
-    const card = current;
-    touchedRef.current = true;
-    const placeId = saveNew(card.r, coords); // side effect kept out of the state updater
-    addPick(placeId);
-    newMemoryRef.current = recordNewSwipe(card.r, "right");
-    setUndo((u) => [...u, { key: card.key, placeId, newSwipe: { restaurant: card.r, dir: "right" }, pick: placeId }]);
-    onToast(`Added to watchlist · ${picks.length + 1} picked`);
-    seenRef.current.add(card.key);
-    setDetailNew(null);
-    // Same wait as a swipe: the next card arrives with its picture.
-    const gen = runGen.current;
-    const behind = behindCover();
-    advancing.current = true;
-    void warmCover(behind).then(() => {
-      advancing.current = false;
-      if (runGen.current === gen) setPos((p) => p + 1);
-    });
-  };
-
   const doUndo = () => {
     if (exiting || advancing.current || !undo.length) return;
     const last = undo[undo.length - 1];
@@ -758,55 +811,10 @@ export default function SwipeMode({
   };
 
   const reshuffle = () => {
+    recheckHours.current = true;
     seenRef.current.clear();
     setSeed((s) => s + 1);
   };
-
-  // ---- keyboard (desktop / PWA — no touch) -------------------------------
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      const t = e.target as HTMLElement | null;
-      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
-      if (doors !== "closed") {
-        if (e.key === "Escape") {
-          e.preventDefault();
-          if (doors === "form") setDoors("doors");
-          else leaveDoors();
-        }
-        return;
-      }
-      if (detailNew || confirmHide || lensOpen || picksOpen) {
-        if (e.key === "Escape") {
-          e.preventDefault();
-          if (picksOpen) setPicksOpen(false);
-          else if (lensOpen) setLensOpen(false);
-          else if (detailNew) setDetailNew(null);
-          else keepAround();
-        }
-        return;
-      }
-      if (["ArrowLeft", "ArrowRight", "Backspace"].includes(e.key) || e.key.toLowerCase() === "u") {
-        endCoach();
-      }
-      if (e.key === "ArrowLeft") {
-        e.preventDefault();
-        commit("left");
-      } else if (e.key === "ArrowRight") {
-        e.preventDefault();
-        commit("right");
-      } else if (e.key === "Backspace" || e.key.toLowerCase() === "u") {
-        e.preventDefault();
-        doUndo();
-      } else if (e.key === "Escape") {
-        e.preventDefault();
-        if (lensOpen) setLensOpen(false);
-        else onRequestClose();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [deck, pos, exiting, detailNew, confirmHide, lensOpen, picksOpen, undo.length, phase, doors, dontAsk]);
 
   // ---- render ------------------------------------------------------------
   // A right swipe does two different things, so it can't wear one label. On a
@@ -836,10 +844,13 @@ export default function SwipeMode({
   // Busy the whole time a Swiggy fetch is in flight — not just on first load — so
   // a cuisine/keyword change hides the previous pool's cards immediately instead
   // of leaving them swipeable against a lens they no longer match.
-  const busy = (source !== "saved" && loadingNew) || landing;
+  const busy = loadingNew || landing || landedRun !== runKey || (query.openNow && hours.checking);
   // A Swiggy failure has to read differently from "no matches" — the deck is
   // empty either way, but only one of them is fixable by changing the filter.
-  const newFailed = source !== "saved" && newError !== null;
+  const swiggyFailed = searchKey !== null && newError !== null;
+  // On Both, your own places still make a deck when Swiggy doesn't answer.
+  const newFailed = swiggyFailed && (source === "new" || empty);
+  const savedOnly = swiggyFailed && !newFailed && !busy;
   // Swiggy answered, and its answer was nothing. Distinct from a failure (there
   // is nothing to reconnect or retry) and from a tight lens (there is nothing
   // to loosen — the catalogue simply has no match for the term).
@@ -847,13 +858,59 @@ export default function SwipeMode({
   // catalogue answer produced exactly the "loosen a filter" message this branch
   // exists to avoid.
   const emptyFromSwiggy =
-    source !== "saved" && !newError && swiggy.length === 0 && searchedTerms.length > 0;
+    source !== "saved" && !query.openNow && !newError && swiggy.length === 0 && searchedTerms.length > 0;
   // The ask named only things Dineout does not list (lib/swiggyTerms.ts). No
   // search ran; the honest deck is empty and says so.
-  const unsupportedAsk = source !== "saved" && (searchPlan.unsupported?.length ?? 0) > 0;
+  const unsupportedAsk = source !== "saved" && !query.openNow && (searchPlan.unsupported?.length ?? 0) > 0;
   // Held while the doors are up, so the deal and the coach play when the deck
   // is actually in front of you, not behind a choice.
   const showCards = doors === "closed" && !busy && !newFailed && !empty && !exhausted;
+
+  // ---- keyboard (desktop / PWA — no touch) -------------------------------
+  // Only a card you can see can be swiped.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const t = e.target as HTMLElement | null;
+      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
+      if (doors !== "closed") {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          if (doors === "form") setDoors("doors");
+          else leaveDoors();
+        }
+        return;
+      }
+      if (confirmHide || lensOpen || picksOpen) {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          if (picksOpen) setPicksOpen(false);
+          else if (lensOpen) setLensOpen(false);
+          else keepAround();
+        }
+        return;
+      }
+      if (["ArrowLeft", "ArrowRight", "Backspace"].includes(e.key) || e.key.toLowerCase() === "u") {
+        endCoach();
+      }
+      if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        if (showCards) commit("left");
+      } else if (e.key === "ArrowRight") {
+        e.preventDefault();
+        if (showCards) commit("right");
+      } else if (e.key === "Backspace" || e.key.toLowerCase() === "u") {
+        e.preventDefault();
+        doUndo();
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        if (lensOpen) setLensOpen(false);
+        else onRequestClose();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [deck, pos, exiting, confirmHide, lensOpen, picksOpen, showCards, undo.length, phase, doors, dontAsk]);
 
   // ---- covers ahead of the stack ------------------------------------------
   // Warm the next few covers (lib/covers.ts) so a run of quick swipes never
@@ -991,7 +1048,14 @@ export default function SwipeMode({
         // its Apply.
         inert={covered}
       >
-        <SourceSwitch source={source} onPick={lens.setSource} dense />
+        <SourceSwitch
+          source={source}
+          onPick={(s) => {
+            recheckHours.current = s !== source; // New and Both drop some filters
+            lens.setSource(s);
+          }}
+          dense
+        />
         <div className="scroll-quiet mt-2 flex gap-1.5 overflow-x-auto pb-0.5">
           <button
             onClick={() => setLensOpen(true)}
@@ -1031,7 +1095,10 @@ export default function SwipeMode({
           {lens.applied.map((a) => (
             <button
               key={a.key}
-              onClick={() => lens.removeApplied(a)}
+              onClick={() => {
+                recheckHours.current = true;
+                lens.removeApplied(a);
+              }}
               aria-label={`Remove ${a.label}`}
               className="press flex min-h-[32px] shrink-0 items-center gap-1 pl-3 pr-2.5 text-[12.5px] font-semibold"
               style={{ borderRadius: "var(--radius-chip)", background: "oklch(0.97 0 0)", color: "oklch(0.16 0.006 260)" }}
@@ -1042,6 +1109,16 @@ export default function SwipeMode({
           ))}
         </div>
       </div>
+      {query.openNow && (
+        <p role="status" className="mt-1 text-center text-[12px]" style={{ color: "var(--text-tertiary)" }}>
+          {hours.label}
+        </p>
+      )}
+      {savedOnly && (
+        <p role="status" className="mt-1 text-center text-[12px]" style={{ color: "var(--text-tertiary)" }}>
+          Couldn’t load new places. These are your saved ones.
+        </p>
+      )}
       <div aria-hidden className="shrink-0" style={{ height: "0.6rem" }} />
 
       {/* ---- card stage: whatever is left ----
@@ -1052,7 +1129,7 @@ export default function SwipeMode({
           undo carry the same clamp below: absolutely positioned with both
           insets set, max-width + auto margins centre them over the column,
           not the window. */}
-      <div className="relative mx-auto min-h-0 w-full max-w-[430px] flex-1" inert={covered}>
+      <div className="relative mx-auto min-h-0 w-full max-w-[430px] flex-1" style={{ marginBottom: phase === "coach" && !covered ? COACH_BAR_H : 0 }} inert={covered}>
         {/* Nothing is dealt behind the doors: the deal animation is the
             arrival, so it plays when the deck is actually in front of you. */}
         {doors !== "closed" ? null : busy ? (
@@ -1066,25 +1143,42 @@ export default function SwipeMode({
           <Centered>
             <p className="text-[15px] font-semibold" style={{ color: "var(--text-secondary)" }}>
               {newError === "owner_only"
-                ? "Swiggy is Keerthan’s only"
+                ? "Sign in to see new places"
                 : newError === "swiggy_reauth"
-                  ? "Swiggy needs reconnecting"
+                  ? (siteOwner ? "Swiggy needs reconnecting" : "New places are off right now")
                   : newError === "swiggy_busy"
                     ? "Swiggy is busy"
                     : "Swiggy didn’t answer"}
             </p>
             <p className="mt-1 text-[12.5px] leading-snug" style={{ color: "var(--text-tertiary)" }}>
-              {/* owner_only is a 403 that will never change on this device, so it
-                  must not read like an outage — that invites retrying forever. */}
               {newError === "owner_only"
-                ? "Discovering new restaurants runs on his Swiggy account, so it only works there. Your own saved places work normally."
+                ? "Your saved places still work."
                 : newError === "swiggy_reauth"
-                  ? "Access tokens last 5 days. Reconnect below — a phone OTP on Swiggy's page, and the deck comes back."
+                  ? !siteOwner ? "Your saved places still work." : "Access tokens last 5 days. Reconnect below — a phone OTP on Swiggy's page, and the deck comes back."
                   : newError === "swiggy_busy"
-                    ? "Too many Dineout requests in the last minute. Give it a moment — your saved places still work."
+                    ? retrySeconds > 60
+                      ? `Try again in ${retryMinutes} minutes. Your saved places still work.`
+                      : retrySeconds > 0
+                        ? `Try again in ${retrySeconds} ${retrySeconds === 1 ? "second" : "seconds"}. Your saved places still work.`
+                        : "Try again. Your saved places still work."
                     : "Dineout is unreachable right now — your saved places still work."}
             </p>
-            {newError === "swiggy_reauth" && (
+            {newError !== "owner_only" && newError !== "swiggy_reauth" && (
+              <button
+                onClick={() => setAttempt((n) => n + 1)}
+                disabled={retrySeconds > 0}
+                className="press mt-4 px-4 py-2.5 text-[13.5px] font-semibold"
+                style={{
+                  borderRadius: "var(--radius-chip)",
+                  border: "1px solid var(--border-strong)",
+                  color: "var(--text-primary)",
+                  opacity: retrySeconds > 0 ? 0.6 : 1,
+                }}
+              >
+                Try again
+              </button>
+            )}
+            {newError === "swiggy_reauth" && siteOwner && (
               <button
                 onClick={() => {
                   setReconnecting(true);
@@ -1242,9 +1336,6 @@ export default function SwipeMode({
                       onOpenDetails={() => {
                         if (card.kind === "saved") onOpenSaved(card.place.id);
                       }}
-                      onBook={() => {
-                        if (card.kind === "new") setDetailNew(card.r);
-                      }}
                     />
                   </div>
                 </div>
@@ -1359,7 +1450,7 @@ export default function SwipeMode({
           role="dialog"
           aria-label="How do you want to choose?"
         >
-          <div className="mx-auto flex w-full max-w-[430px] flex-1 flex-col px-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] pt-6">
+          <div className="mx-auto flex w-full max-w-[430px] min-h-0 flex-1 flex-col overflow-y-auto px-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] pt-6">
             {/* One composition, not a headline stranded over a void: the
                 question sits directly on its two answers, and the whole group
                 rides low, in the thumb's reach. The spacer is ABOVE it. */}
@@ -1413,7 +1504,7 @@ export default function SwipeMode({
           areasFor={areasFor}
           variant="form"
           onClose={() => setDoors("doors")}
-          onApply={leaveDoors}
+          onApply={(next) => { checkLensHours(next); leaveDoors(); }}
         />
       )}
 
@@ -1422,7 +1513,7 @@ export default function SwipeMode({
           lens={lens}
           areasFor={areasFor}
           onClose={() => setLensOpen(false)}
-          onApply={() => setLensOpen(false)}
+          onApply={(next) => { checkLensHours(next); setLensOpen(false); }}
           // Panel first, then the outro — the leaving animation belongs to the
           // deck, not to a sheet it would otherwise play under.
           onOpenMap={() => {
@@ -1445,15 +1536,6 @@ export default function SwipeMode({
           }}
           onRemove={removePick}
           onClear={clearPicks}
-        />
-      )}
-
-      {detailNew && (
-        <NewCardDetail
-          r={detailNew}
-          coords={coords}
-          onAdd={addFromDetail}
-          onClose={() => setDetailNew(null)}
         />
       )}
 

@@ -22,6 +22,7 @@
 // — nothing here writes, migrates, or deletes. restorePlaces() in lib/store.ts
 // is the separate, explicit step.
 
+import { withoutGoogleContent } from "./placeContent";
 import type { Place } from "./types";
 import { SEED_PLACES } from "./seed";
 
@@ -216,6 +217,12 @@ function readDirty(errors: string[]): string[] {
 // treats the legacy DB's existence as meaningful — its first-open migration
 // deletes a legacy DB it had to create. A diagnostic that conjures the thing it
 // is looking for would poison exactly the evidence it came to collect.
+export function knownGooglePhotoIds(stores = scanLocalStorage([])): Set<string> {
+  return new Set(stores.flatMap((store) => store.places.flatMap((place) =>
+    (place.photos ?? []).filter((ph) => ph.source === "google").map((ph) => ph.id)
+  )));
+}
+
 async function openExisting(name: string): Promise<IDBDatabase | null> {
   if (typeof indexedDB === "undefined") return null;
   if (typeof indexedDB.databases === "function") {
@@ -341,7 +348,7 @@ export async function scanForLostData(live: Place[]): Promise<RecoveryReport> {
       if (!seen || ts(p) > ts(seen)) byId.set(p.id, p);
     }
   }
-  const missing = Array.from(byId.values()).sort((a, b) =>
+  const missing = Array.from(byId.values(), withoutGoogleContent).sort((a, b) =>
     (b.createdAt ?? "").localeCompare(a.createdAt ?? "")
   );
 
@@ -358,6 +365,7 @@ export async function scanForLostData(live: Place[]): Promise<RecoveryReport> {
   // commit() only deletes a photo it watched a place lose.
   const referenced = new Set<string>();
   for (const p of [...live, ...byId.values()]) for (const ph of p.photos ?? []) referenced.add(ph.id);
+  for (const id of knownGooglePhotoIds(stores)) photos.delete(id);
   const orphans: OrphanPhoto[] = [];
   photos.forEach((v, id) => {
     if (referenced.has(id)) return;
@@ -365,7 +373,7 @@ export async function scanForLostData(live: Place[]): Promise<RecoveryReport> {
   });
 
   return {
-    stores,
+    stores: stores.map((s) => ({ ...s, places: s.places.map(withoutGoogleContent) })),
     missing,
     danglingDirty,
     photos: { total: photos.size, orphans },
@@ -380,8 +388,8 @@ export async function hydratePhotos(places: Place[]): Promise<Place[]> {
   if (!places.length) return places;
   const errors: string[] = [];
   const photos = await scanPhotos(errors);
-  if (!photos.size) return places;
-  return places.map((p) => {
+  return places.map((raw) => {
+    const p = withoutGoogleContent(raw);
     if (!p.photos?.length) return p;
     return {
       ...p,

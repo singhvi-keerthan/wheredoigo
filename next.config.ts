@@ -22,10 +22,9 @@ const nextConfig: NextConfig = {
     return [{ source: "/:path*", headers: securityHeaders }];
   },
   images: {
-    // The share view's photos are served by a route, and the map Ask mascot is
-    // a fixed public asset. `search: ""` pins both to query-less paths.
+    // Only the map Ask mascot. The public map's photos are never resized here:
+    // the resized copy would be kept for hours after a photo is made private.
     localPatterns: [
-      { pathname: "/api/go/photo/**", search: "" },
       { pathname: "/decide-mascot.png", search: "" },
     ],
   },

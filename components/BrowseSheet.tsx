@@ -1,11 +1,13 @@
 "use client";
 
+import { carouselIndex } from "@/lib/format";
+
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { X, ArrowLeft, ChevronRight, Star, MapPin, MapPinOff, Images, Navigation } from "lucide-react";
 import { usePlaces } from "@/lib/store";
 import { NAMESPACE_LABELS, type Place, type TagNamespace } from "@/lib/types";
-import { coverPhoto, photosSorted, leadRating, stateMeta, hoursPill, directionsUrl } from "@/lib/format";
+import { coverPhoto, photosSorted, leadRating, stateMeta, directionsUrl } from "@/lib/format";
 import PlaceGlyph from "./PlaceGlyph";
 
 // The browse layer — reached from the menu, laid over the map. Five ways into
@@ -62,10 +64,12 @@ type GalleryItem = { key: string; dataUrl: string; place: Place };
 
 export default function BrowseSheet({
   mode,
+  onBack,
   onClose,
   onPick,
 }: {
   mode: BrowseMode;
+  onBack: () => void;
   onClose: () => void;
   onPick: (id: string) => void;
 }) {
@@ -100,7 +104,7 @@ export default function BrowseSheet({
         style={{ background: "var(--sheet)", borderBottom: "1px solid var(--ink-line)" }}
       >
         <button
-          onClick={onClose}
+          onClick={onBack}
           aria-label="Back"
           className="press grid h-8 w-8 shrink-0 place-items-center rounded-full"
           style={{ background: "var(--bg-elevated)", color: "var(--text-secondary)" }}
@@ -207,7 +211,6 @@ function PlaceRow({ place, onPick }: { place: Place; onPick: (id: string) => voi
   const cover = coverPhoto(place);
   const rating = leadRating(place);
   const meta = stateMeta(place);
-  const hours = hoursPill(place);
   return (
     <button
       onClick={() => onPick(place.id)}
@@ -246,7 +249,6 @@ function PlaceRow({ place, onPick }: { place: Place; onPick: (id: string) => voi
               {rating.value.toFixed(1)}
             </span>
           )}
-          {hours && <span style={{ color: hours.color }}>{hours.label}</span>}
         </span>
       </span>
       <ChevronRight size={17} className="shrink-0" style={{ color: "var(--text-tertiary)" }} />
@@ -286,7 +288,7 @@ function GalleryLightbox({
         ref={trackRef}
         onScroll={(e) => {
           const el = e.currentTarget;
-          setIndex(Math.round(el.scrollLeft / el.clientWidth));
+          setIndex(carouselIndex(el.scrollLeft, el.clientWidth, items.length));
         }}
         className="scroll-quiet flex h-full w-full snap-x snap-mandatory overflow-x-auto"
       >

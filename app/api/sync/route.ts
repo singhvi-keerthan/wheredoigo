@@ -1,17 +1,21 @@
 import { crossOrigin, forbidden, unauthorized, ownerFrom, ownerTag, logEvent } from "@/lib/api-guard";
-import { chargeMiss, rateLimit, clientIp, tooMany } from "@/lib/ratelimit";
+import { reserveGuess } from "@/lib/keyGuess";
+import { forgetDevice, rememberDevice } from "@/lib/loginKeys";
+import { rateLimit, clientIp, tooMany } from "@/lib/ratelimit";
 import { LIMITS, placeCount } from "@/lib/quota";
 import {
   ensureSchema,
   pullPlaces,
   pullTags,
+  photoRemovalState,
   pushPlaces,
   pushTags,
   syncConfigured,
   countLive,
   latestUpdate,
   existingIds,
-  ownerExists,
+  openLibrary,
+  allowAgain,
   registerOwner,
   registerAlias,
   resolveAlias,
@@ -23,11 +27,13 @@ import {
 //
 // Auth is a capability: the client computes sha256 of a secret — a recovery
 // phrase, or a phone-and-password account — and sends it as
-// `Authorization: Bearer <64-hex>`. That hash IS the owner key; every row is
-// scoped to it. The secret itself never leaves the device.
+// `Authorization: Bearer <64-hex>`. That hash opens the library; what the
+// database files it under is worked out from it (lib/loginKeys.ts). The secret
+// itself never leaves the device.
 //
 //   GET  /api/sync?since=<iso>        → { places, tags } changed since `since`
-//   GET  /api/sync?probe=1[&alt=hex]  → { exists, places, updatedAt } — NO records
+//   GET  /api/sync?probe=1            → { exists, places, updatedAt } — NO records
+//        [X-Alt-Key: hex]
 //   POST /api/sync                    → upsert { places, tags }, last-write-wins
 //
 // ---- the two budgets -------------------------------------------------------
@@ -37,33 +43,36 @@ import {
 //
 //   BUSY   — every call, per address. Stops one client hammering the database.
 //   MISS   — only calls whose owner key names NO library, per address. This is
-//            the guessing budget, and it is small.
+//            the guessing budget, and it is small. It is held before the lookup
+//            and handed back when the key is real (lib/keyGuess.ts), so once it
+//            is spent a right guess is refused like a wrong one.
 //
-// The asymmetry is the point: a real user's key exists, so they never spend a
-// MISS and never notice the limit; a dictionary run spends nothing else.
+// The asymmetry is the point: a real user's key exists, so they never use up a
+// MISS; a dictionary run uses nothing else. A device that has synced before is
+// let past the MISS budget altogether.
 //
-// "Names no library" is `ownerExists`, NOT "returned no rows". Those came apart
-// in three ways that all punished honest users: a brand-new library has no
+// "Names no library" is `openLibrary`'s answer, NOT "returned no rows". Those
+// came apart in three ways that all punished honest users: a brand-new library has no
 // places, a library whose places were all deleted has none either, and a
 // cursored pull with nothing new returns an empty array every time. All three
 // used to be charged as guesses; the first two were also told their own key
 // opened nothing.
 const BUSY = { limit: 600, windowSec: 3600 };
-// (MISS itself lives in lib/ratelimit.ts: /api/photo spends from it too.)
+// (MISS itself lives in lib/keyGuess.ts: other routes spend from it too.)
 //
 // New libraries one address may create in a day. Existing ones never count.
 const NEW_LIBRARY = { limit: 10, windowSec: 86400 };
 
-async function overBusy(request: Request): Promise<boolean> {
+async function busyResponse(request: Request): Promise<Response | null> {
   const r = await rateLimit(`sync:busy:${clientIp(request)}`, BUSY.limit, BUSY.windowSec);
   if (!r.ok) logEvent("sync", "rate_limited", { budget: "busy", count: r.count, limit: r.limit });
-  return !r.ok;
+  return r.ok ? null : tooMany(r);
 }
 
-async function overMiss(request: Request): Promise<boolean> {
-  const r = await chargeMiss(request);
-  if (!r.ok) logEvent("sync", "rate_limited", { budget: "miss", count: r.count, limit: r.limit });
-  return !r.ok;
+// The library was deleted, from this device or another. The device keeps its
+// own copy of the places and stops syncing.
+function deletedAccount(): Response {
+  return Response.json({ error: "account_deleted" }, { status: 410, headers: forgetDevice() });
 }
 
 const HEX64 = /^[0-9a-f]{64}$/;
@@ -71,7 +80,8 @@ const HEX64 = /^[0-9a-f]{64}$/;
 export async function GET(request: Request) {
   if (crossOrigin(request)) return forbidden();
   if (!syncConfigured) return Response.json({ error: "sync_disabled" }, { status: 503 });
-  if (await overBusy(request)) return tooMany();
+  const busy = await busyResponse(request);
+  if (busy) return busy;
 
   const own = ownerFrom(request);
   if (!own) return unauthorized();
@@ -90,8 +100,11 @@ export async function GET(request: Request) {
   // otherwise the users the legacy fallback was written for would burn the
   // budget twice per try and get locked out by their own recovery path.
   if (params.get("probe")) {
-    const alt = params.get("alt");
+    const alt = request.headers.get("x-alt-key") ?? params.get("alt"); // the address: tabs open since before
     const candidates = [own, ...(alt && HEX64.test(alt) && alt !== own ? [alt] : [])];
+    // The device cookie vouches for one key, so it cannot cover a second.
+    const guess = await reserveGuess(request, own, { trustDevice: candidates.length === 1 });
+    if (guess.refusal) return guess.refusal;
     try {
       await ensureSchema();
       // A candidate is either an owner key itself, or a recovery phrase's hash
@@ -102,13 +115,15 @@ export async function GET(request: Request) {
         candidates.map(async (c) => {
           const aliased = await resolveAlias(c);
           const real = aliased ?? c;
-          return { owner: real, exists: await ownerExists(real) };
+          return openLibrary(real);
         })
       );
       const hits = found.filter((f) => f.exists);
 
+      // Every key asked about has to be real. A caller's own library sent
+      // alongside a guess must not make the guess free.
+      if (hits.length === candidates.length) await guess.real();
       if (!hits.length) {
-        if (await overMiss(request)) return tooMany();
         logEvent("sync", "probe", { owner: ownerTag(own), exists: false });
         return Response.json({ exists: false, owner: own, places: 0, updatedAt: null, ambiguous: false });
       }
@@ -118,8 +133,8 @@ export async function GET(request: Request) {
       // library can only have been made before this change, which is exactly
       // who is typing an old-format phrase. `ambiguous` travels so the UI can
       // say so rather than quietly picking for them.
-      const chosen = hits[hits.length - 1]!.owner;
-      const [places, updatedAt] = await Promise.all([countLive(chosen), latestUpdate(chosen)]);
+      const { id, bearer: chosen } = hits[hits.length - 1]!;
+      const [places, updatedAt] = await Promise.all([countLive(id), latestUpdate(id)]);
       logEvent("sync", "probe", { owner: ownerTag(chosen), exists: true, places, ambiguous: hits.length > 1 });
       return Response.json({ exists: true, owner: chosen, places, updatedAt, ambiguous: hits.length > 1 });
     } catch {
@@ -128,16 +143,25 @@ export async function GET(request: Request) {
   }
 
   const since = params.get("since");
+  const revision = params.get("revision");
+  if (revision !== null && !/^\d{1,18}$/.test(revision)) {
+    return Response.json({ error: "invalid_revision" }, { status: 400 });
+  }
+  const guess = await reserveGuess(request, own);
+  if (guess.refusal) return guess.refusal;
   try {
     await ensureSchema();
-    const [places, tags] = await Promise.all([pullPlaces(own, since), pullTags(own, since)]);
-    // Charge a guess only when the KEY names nothing — checked, not inferred
+    const library = await openLibrary(own);
+    // A guess costs only when the KEY names nothing — checked, not inferred
     // from an empty result, and checked on the cursored path too. Inferring it
     // let a guesser skip the budget entirely by passing `?since=1970-…`.
-    if (!places.length && !tags.length && !(await ownerExists(own))) {
-      if (await overMiss(request)) return tooMany();
-    }
-    return Response.json({ places, tags });
+    if (library.exists || library.deleted) await guess.real();
+    if (library.deleted) return deletedAccount();
+    const [places, tags, photos] = await Promise.all([
+      pullPlaces(library, since, revision), pullTags(library.id, since), photoRemovalState(library),
+    ]);
+    const cursor = places.reduce((max, row) => row.revision && BigInt(row.revision) > BigInt(max) ? row.revision : max, revision ?? "0");
+    return Response.json({ places, tags, cursor, photos }, { headers: library.exists ? rememberDevice(request, own) : {} });
   } catch {
     logEvent("sync", "pull_failed", { owner: ownerTag(own) });
     return Response.json({ error: "pull_failed" }, { status: 500 });
@@ -147,7 +171,8 @@ export async function GET(request: Request) {
 export async function POST(request: Request) {
   if (crossOrigin(request)) return forbidden();
   if (!syncConfigured) return Response.json({ error: "sync_disabled" }, { status: 503 });
-  if (await overBusy(request)) return tooMany();
+  const busy = await busyResponse(request);
+  if (busy) return busy;
 
   const own = ownerFrom(request);
   if (!own) return unauthorized();
@@ -161,7 +186,7 @@ export async function POST(request: Request) {
     return Response.json({ error: "payload_too_large", limit: LIMITS.syncBodyBytes }, { status: 413 });
   }
 
-  let body: { places?: PlaceRow[]; tags?: TagRow[]; phone?: string; alias?: string };
+  let body: { places?: PlaceRow[]; tags?: TagRow[]; phone?: string; alias?: string; create?: boolean; connect?: boolean };
   try {
     body = await request.json();
   } catch {
@@ -179,24 +204,50 @@ export async function POST(request: Request) {
     return Response.json({ error: "batch_too_large", limit: LIMITS.rowsPerPush }, { status: 413 });
   }
 
+  const guess = await reserveGuess(request, own);
+  if (guess.refusal) return guess.refusal;
   try {
     await ensureSchema();
 
-    if (!(await ownerExists(own))) {
-      const fresh = await rateLimit(`sync:new:${clientIp(request)}`, NEW_LIBRARY.limit, NEW_LIBRARY.windowSec, { strict: true });
+    let library = await openLibrary(own);
+    // Only a person signing up again may reuse a deleted login. Any other push
+    // is a device that has not heard about the deletion yet.
+    if (library.deleted && body.create !== true) {
+      await guess.real();
+      return deletedAccount();
+    }
+    if (!library.exists) {
+      if (body.connect === true && body.create !== true) {
+        return Response.json({ error: "library_not_found" }, { status: 404 });
+      }
+      const fresh = await rateLimit(`sync:new:${clientIp(request)}`, NEW_LIBRARY.limit, NEW_LIBRARY.windowSec);
       if (!fresh.ok) {
         logEvent("sync", "rate_limited", { budget: "new_library", count: fresh.count, limit: fresh.limit });
-        return tooMany();
+        return tooMany(fresh);
       }
+      if (library.deleted) {
+        await allowAgain(own);
+        library = await openLibrary(own);
+      }
+    } else {
+      // Only for a key that was real when it arrived. Making a library stays
+      // counted, or the cap on new ones would tell a real key from a wrong one.
+      await guess.real();
     }
 
     // A push is what makes an owner real — including an empty one, which is how
     // a device registers a brand-new library before it holds anything.
-    await registerOwner(own, phone);
+    await registerOwner(library, phone);
     // The recovery phrase minted at sign-up, pointed at this owner. Registered
     // on the push rather than a route of its own so it lands in the same call
     // that creates the library, and never before it exists.
-    if (alias && alias !== own) await registerAlias(alias, own);
+    if (alias && alias !== own) await registerAlias(alias, library);
+    const recoveryConfirmed = body.connect === true && alias
+      ? alias !== own && await resolveAlias(alias) === own
+      : false;
+    if (body.connect === true && alias && !recoveryConfirmed) {
+      return Response.json({ error: "recovery_conflict" }, { status: 409 });
+    }
 
     // Count only genuinely NEW places against the ceiling, and net off the
     // deletes in the same batch. Editing or deleting at the limit has to stay
@@ -204,11 +255,11 @@ export async function POST(request: Request) {
     // block the very action that gets someone back under it.
     const incoming = places.filter((p) => !p.deleted_at).map((p) => p.id);
     if (incoming.length) {
-      const known = await existingIds(own, incoming);
+      const known = await existingIds(library.id, incoming);
       const fresh = incoming.filter((id) => !known.has(id)).length;
       if (fresh > 0) {
         const removals = places.filter((p) => p.deleted_at).length;
-        const live = await placeCount(own);
+        const live = await placeCount(library.id);
         if (live + fresh - removals > LIMITS.placesPerOwner) {
           logEvent("sync", "quota_places", { owner: ownerTag(own), live, fresh, removals, limit: LIMITS.placesPerOwner });
           return Response.json({ error: "quota_exceeded", limit: LIMITS.placesPerOwner, used: live }, { status: 507 });
@@ -216,9 +267,12 @@ export async function POST(request: Request) {
       }
     }
 
-    await Promise.all([pushPlaces(own, places), pushTags(own, tags)]);
+    await Promise.all([pushPlaces(library, places), pushTags(library.id, tags)]);
     logEvent("sync", "push", { owner: ownerTag(own), places: places.length, tags: tags.length });
-    return Response.json({ ok: true });
+    return Response.json({
+      ok: true,
+      ...(body.connect === true ? { connected: true, recoveryConfirmed } : {}),
+    }, { headers: rememberDevice(request, own) });
   } catch {
     logEvent("sync", "push_failed", { owner: ownerTag(own) });
     return Response.json({ error: "push_failed" }, { status: 500 });

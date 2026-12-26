@@ -3,7 +3,7 @@
 import { useEffect, useRef } from "react";
 import Link from "next/link";
 import { X, Images, Store, UtensilsCrossed, MapPinned, Pizza, Download, Upload, ChevronRight, Compass, Layers, LifeBuoy } from "lucide-react";
-import { usePlaces, downloadBackup, importData } from "@/lib/store";
+import { usePlaces, downloadBackup, importData, photosNotHere } from "@/lib/store";
 import type { TagNamespace } from "@/lib/types";
 import type { BrowseMode } from "./BrowseSheet";
 import { useSheetDrag } from "./useSheetDrag";
@@ -18,11 +18,15 @@ export default function MenuSheet({
   onClose,
   onOpenBrowse,
   onOpenSwipe,
+  onOpenMapsImport,
+  onSignIn,
   onToast,
 }: {
   onClose: () => void;
   onOpenBrowse: (mode: BrowseMode) => void;
   onOpenSwipe: () => void;
+  onOpenMapsImport: () => void;
+  onSignIn: () => void;
   onToast: (msg: string) => void;
 }) {
   const places = usePlaces();
@@ -41,6 +45,7 @@ export default function MenuSheet({
   }, [onClose]);
 
   const photoCount = places.reduce((n, p) => n + p.photos.filter((ph) => ph.dataUrl).length, 0);
+  const notHere = photosNotHere(places);
   const distinct = (ns: TagNamespace) =>
     new Set(places.flatMap((p) => p.tags.filter((t) => t.namespace === ns).map((t) => t.value))).size;
   const areaCount = new Set(places.map((p) => p.area?.trim()).filter(Boolean)).size;
@@ -54,7 +59,10 @@ export default function MenuSheet({
   ];
 
   const doExport = () => {
-    onToast(`Exported ${downloadBackup()} places`);
+    const { places, missing } = downloadBackup();
+    onToast(missing
+      ? `Exported ${places} places, without ${missing} ${missing === 1 ? "photo" : "photos"}`
+      : `Exported ${places} places`);
     onClose();
   };
 
@@ -217,7 +225,7 @@ export default function MenuSheet({
         <p className="mb-2 mt-5 text-[11px] font-bold uppercase tracking-[0.08em]" style={{ color: "var(--text-tertiary)" }}>
           Sync
         </p>
-        <SyncSection onToast={onToast} />
+        <SyncSection onToast={onToast} onSignIn={onSignIn} />
 
         {/* backup — the v1 insurance policy */}
         <p className="mb-2 mt-5 text-[11px] font-bold uppercase tracking-[0.08em]" style={{ color: "var(--text-tertiary)" }}>
@@ -235,7 +243,9 @@ export default function MenuSheet({
                 Export backup
               </span>
               <span className="block text-[12.5px]" style={{ color: "var(--text-tertiary)" }}>
-                Everything — places, visits, photos — as one file
+                {notHere
+                  ? `${notHere} ${notHere === 1 ? "photo isn’t" : "photos aren’t"} on this device yet and would be left out. Sync first`
+                  : "Everything — places, visits, photos — as one file"}
               </span>
             </span>
             <ChevronRight size={17} style={{ color: "var(--text-tertiary)" }} />
@@ -254,6 +264,17 @@ export default function MenuSheet({
                 Replaces the current library with a backup file
               </span>
             </span>
+            <ChevronRight size={17} style={{ color: "var(--text-tertiary)" }} />
+          </button>
+
+          <button
+            id="maps-import"
+            onClick={onOpenMapsImport}
+            className="press flex w-full items-center gap-3 rounded-[var(--radius)] px-3.5 py-3 text-left"
+            style={{ background: "var(--bg-elevated)", border: "1px solid var(--ink-line)" }}
+          >
+            <MapPinned size={18} style={{ color: "var(--text-secondary)" }} />
+            <span className="flex-1 text-[15px] font-semibold" style={{ color: "var(--text-primary)" }}>Import from Google Maps</span>
             <ChevronRight size={17} style={{ color: "var(--text-tertiary)" }} />
           </button>
 
@@ -300,7 +321,7 @@ export default function MenuSheet({
             per-surface ones live on the cards and sheets that show MCP data. */}
         <div className="mt-4 flex flex-wrap items-baseline gap-x-1.5 px-1">
           <span className="text-[11px]" style={{ color: "var(--text-tertiary)" }}>
-            Dining discovery and table booking —
+            Dining discovery —
           </span>
           <PoweredBySwiggy />
         </div>

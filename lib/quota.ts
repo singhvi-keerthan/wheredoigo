@@ -12,6 +12,7 @@
 // exactly that. Raising one is a one-line change here.
 
 import { neon } from "@neondatabase/serverless";
+import { SYNC_BODY_BYTES, SYNC_ROWS_PER_PUSH } from "./sync/limits";
 
 const url = process.env.SYNC_DATABASE_URL;
 const sql = url ? neon(url) : null;
@@ -21,11 +22,11 @@ export const LIMITS = {
   // One sync batch. The CLIENT chunks to this (lib/sync/client.ts pushes in
   // slices), so it is a batch size rather than a library ceiling — a 900-place
   // first connect goes up as two requests instead of being refused forever.
-  rowsPerPush: 500,
+  rowsPerPush: SYNC_ROWS_PER_PUSH,
   // Under Vercel's own ~4.5 MB request ceiling, so an oversized push fails with
   // this app's error rather than the platform's opaque one. At 8 MB the check
   // could never fire: the request died upstream first.
-  syncBodyBytes: 4 * 1024 * 1024,
+  syncBodyBytes: SYNC_BODY_BYTES,
   photoBytes: 8 * 1024 * 1024, // one photo, after base64 decode
   photoBytesPerOwner: 250 * 1024 * 1024,
 } as const;
@@ -75,15 +76,4 @@ export async function photoQuota(owner: string, photoId: string, bytes: number):
   const existing = Number(rows[0]?.existing ?? 0);
   const after = total - existing + bytes;
   return { ok: after <= LIMITS.photoBytesPerOwner, used: after, limit: LIMITS.photoBytesPerOwner };
-}
-
-// Record what a stored photo occupies. Called only after the blob write lands,
-// so a failed upload never eats quota.
-export async function recordPhoto(owner: string, photoId: string, bytes: number): Promise<void> {
-  if (!sql) return;
-  await ensure();
-  await sql`
-    insert into photo_usage (owner, photo_id, bytes, updated_at)
-    values (${owner}, ${photoId}, ${bytes}, now())
-    on conflict (owner, photo_id) do update set bytes = excluded.bytes, updated_at = now()`;
 }

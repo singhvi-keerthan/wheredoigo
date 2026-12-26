@@ -22,11 +22,11 @@ function failureCode(err: unknown): string {
 // SWIGGY_MCP_TOKEN is set, mock data otherwise (see lib/swiggy.ts).
 //
 // lat/lng are the *user's* coordinates: the tool requires a location and the
-// same pair has to be echoed to slots/book later, so the client sends it.
+// client sends it.
 // areaLat/areaLng are the geocoded centre of the asked locality, when there is
 // one — the concept searches run there instead.
 export async function POST(request: Request) {
-  const gate = await swiggyGate(request, "swiggy/search");
+  const gate = await swiggyGate(request, "swiggy/search", "account");
   if (gate) return gate;
 
   let body: Partial<DineoutSearchQuery>;

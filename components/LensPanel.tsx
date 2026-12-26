@@ -48,14 +48,8 @@ export type Lens = ReturnType<typeof useLens>;
 
 export function useLens() {
   // New by default: "go wild" is a promise of somewhere you haven't been, and
-  // opening it on your own saved places breaks it on the first card. Only
-  // where New can run, though — Swiggy answers to the owner's device alone
-  // (lib/swiggy-gate.ts), so anyone else would open on a refusal. The owner
-  // check resolves after mount, so the default is derived, not stored: until
-  // someone picks, the source follows it.
-  const owner = useIsSiteOwner();
-  const [picked, setSource] = useState<DeckSource | null>(null);
-  const source: DeckSource = picked ?? (owner ? "new" : "saved");
+  // opening it on your own saved places breaks it on the first card.
+  const [source, setSource] = useState<DeckSource>("new");
   const [filters, setFilters] = useState<Filters>(EMPTY_FILTERS);
   // What a Saved-deck ask understood beyond the chips (lib/filterVocab.ts
   // AskExtras). Saved only — it is ignored, and dropped, anywhere else.
@@ -198,7 +192,7 @@ export default function LensPanel({
   areasFor: (source: DeckSource) => string[];
   variant?: "sheet" | "form";
   onClose: () => void; // cancel — the draft is discarded
-  onApply: () => void; // after the draft is committed to the lens
+  onApply: (query: DecideQuery) => void; // after the draft is committed to the lens
   // Leave the mode entirely, back to the map. The sheet is the deck's only
   // menu, so the way out lives on it.
   onOpenMap?: () => void;
@@ -248,10 +242,12 @@ export default function LensPanel({
   const overCap = plan && searchablePicks(draft) > plan.terms.length && plan.terms.length >= 4 ? plan.terms : null;
 
   const apply = () => {
-    lens.setFilters(draft);
+    const filters = pruneFor(draft, source);
+    const extras = source === "saved" ? draftExtras : null;
+    lens.setFilters(filters);
     lens.setSource(source);
-    lens.setExtras(source === "saved" ? draftExtras : null);
-    onApply();
+    lens.setExtras(extras);
+    onApply(withAsk(buildQuery(filters), extras));
   };
 
   // Same route the map's Ask uses (/api/decide). The prompt is only what was
@@ -438,7 +434,7 @@ export default function LensPanel({
         <>
           {moreGroups.map(tagSection)}
 
-          <Section title="Rating" hint="one">
+          <Section title={source === "saved" ? "Your rating" : source === "new" ? "Swiggy rating" : "Your rating / Swiggy rating"} hint="one">
             {withValue(RATINGS, draft.minRating).map((n) => (
               <Chip
                 key={n}

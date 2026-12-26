@@ -5,11 +5,13 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 // 429 handling live in the transport's own fetch, under the SDK, and these
 // tests drive that fetch directly, plus the call wrapper above it.
 let connects = 0;
+const handshake = vi.fn();
 const callTool = vi.fn();
 vi.mock("@modelcontextprotocol/sdk/client/index.js", () => ({
   Client: class {
     connect = vi.fn(async () => {
       connects++;
+      await handshake();
     });
     callTool = (...a: unknown[]) => callTool(...a);
   },

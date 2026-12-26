@@ -1,16 +1,18 @@
 "use client";
 
-import { APIProvider, Map, useMap } from "@vis.gl/react-google-maps";
+import { APIProvider, APILoadingStatus, Map, useApiLoadingStatus, useMap } from "@vis.gl/react-google-maps";
 import { useEffect, useRef, useState } from "react";
 import type { Place } from "@/lib/types";
 import { displayState } from "@/lib/types";
 import { DEFAULT_VIEW } from "@/lib/seed";
 import { cityOf } from "@/lib/city";
-import { noteGpsFix, noteMapCenter, onGeoGranted, noteGeoStatus } from "@/lib/bias";
+import { noteGpsFix, noteMapCenter, onGeoGranted, noteGeoStatus, getGeoStatus } from "@/lib/bias";
 import MapMarker from "./MapMarker";
 import { MAP_BACKGROUND, MAP_STYLES } from "./mapStyle";
 import Pin, { type PinVariant } from "./Pin";
 import PlaceGlyph from "./PlaceGlyph";
+import PlaceList from "./PlaceList";
+import { ownerHeaders } from "@/lib/sync/client";
 import { launchedFromHomeScreen } from "./InstalledAppRedirect";
 
 // A browser key: visible to everyone by design, so it must be restricted to this
@@ -80,11 +82,40 @@ interface MapViewProps {
 }
 
 export default function MapView(props: MapViewProps) {
+  // Google charges when the map is drawn, not when its script loads, so the
+  // script is fetched while the question is out and nobody waits twice.
+  const [draw, setDraw] = useState<"asking" | "map" | "list">("asking");
+  useEffect(() => {
+    let gone = false;
+    // The page that is about to hand over to /app must not use one up.
+    if (props.shared && launchedFromHomeScreen()) return;
+    // Google calls this by name when it refuses the key or its own quota is up.
+    (window as { gm_authFailure?: () => void }).gm_authFailure = () => setDraw("list");
+    fetch("/api/map", { method: "POST", headers: ownerHeaders() })
+      .then((r) => r.status === 429, () => false)
+      .then((refused) => {
+        if (!gone) setDraw((d) => (d === "asking" ? (refused ? "list" : "map") : d));
+      });
+    return () => {
+      gone = true;
+    };
+  }, [props.shared]);
+
+  if (draw === "list") return <PlaceList places={props.places} onSelect={props.onSelect} />;
   return (
     <APIProvider apiKey={MAPS_KEY}>
-      <MapCanvas {...props} />
+      {draw === "map" ? (
+        <MapOrList {...props} />
+      ) : (
+        <div className="absolute inset-0" style={{ background: MAP_BACKGROUND }} />
+      )}
     </APIProvider>
   );
+}
+
+function MapOrList(props: MapViewProps) {
+  const failed = useApiLoadingStatus() === APILoadingStatus.FAILED;
+  return failed ? <PlaceList places={props.places} onSelect={props.onSelect} /> : <MapCanvas {...props} />;
 }
 
 function MapCanvas({ places, selectedId, onSelect, shared = false }: MapViewProps) {
@@ -116,6 +147,7 @@ function MapCanvas({ places, selectedId, onSelect, shared = false }: MapViewProp
     let cancelled = false;
     let permission: PermissionStatus | null = null;
     let watchId: number | null = null;
+    let waiting = false; // for this watch's own first answer
 
     const clearWatch = () => {
       if (watchId != null) {
@@ -129,14 +161,17 @@ function MapCanvas({ places, selectedId, onSelect, shared = false }: MapViewProp
     const startWatch = () => {
       if (watchId != null) return;
       noteGeoStatus("locating");
+      waiting = true;
       watchId = navigator.geolocation.watchPosition(
         (pos) => {
+          waiting = false;
           const c = { lat: pos.coords.latitude, lng: pos.coords.longitude };
           setMe(c);
           noteGpsFix(c); // doubles as the search bias — see lib/bias.ts
           noteGeoStatus("granted");
         },
         (err) => {
+          waiting = false;
           // A geolocation watch is NOT cancelled by an error — the browser
           // keeps trying. Tearing it down here (what this did) turned one
           // routine indoor TIMEOUT into "no avatar until reload", because
@@ -180,28 +215,29 @@ function MapCanvas({ places, selectedId, onSelect, shared = false }: MapViewProp
 
     if (!("permissions" in navigator)) {
       withoutPermissionsApi();
-      return;
+    } else {
+      navigator.permissions
+        .query({ name: "geolocation" as PermissionName })
+        .then((status) => {
+          if (cancelled) return;
+          permission = status;
+          permission.onchange = syncPermission;
+          syncPermission();
+        })
+        // Safari HAS navigator.permissions but rejects the geolocation name, so
+        // this catch — not the branch above — is the live path there.
+        .catch(() => {
+          if (!cancelled) withoutPermissionsApi();
+        });
     }
-
-    navigator.permissions
-      .query({ name: "geolocation" as PermissionName })
-      .then((status) => {
-        if (cancelled) return;
-        permission = status;
-        permission.onchange = syncPermission;
-        syncPermission();
-      })
-      // Safari HAS navigator.permissions but rejects the geolocation name, so
-      // this catch — not the branch above — is the live path there.
-      .catch(() => {
-        if (!cancelled) withoutPermissionsApi();
-      });
 
     return () => {
       cancelled = true;
       if (permission) permission.onchange = null;
       offGrant();
       clearWatch();
+      // Nobody is looking any more, so "Still looking" would never end.
+      if (waiting && getGeoStatus() === "locating") noteGeoStatus("idle");
     };
   }, [shared]);
 
@@ -296,10 +332,11 @@ function MapCanvas({ places, selectedId, onSelect, shared = false }: MapViewProp
     if (!selectedId) return;
     const p = places.find((x) => x.id === selectedId);
     if (!p || !map) return;
+    if (shared) viewSet.current = true;
     map.setZoom(Math.max(map.getZoom() ?? 0, 14 + ZOOM_SHIFT));
     map.panTo({ lat: p.lat, lng: p.lng });
     map.panBy(0, 130); // half the docked sheet, so the pin sits above it
-  }, [selectedId, places, map]);
+  }, [selectedId, places, map, shared]);
 
   return (
     <Map
@@ -308,6 +345,7 @@ function MapCanvas({ places, selectedId, onSelect, shared = false }: MapViewProp
       styles={MAP_STYLES}
       backgroundColor={MAP_BACKGROUND}
       disableDefaultUI
+      keyboardShortcuts={false} // also takes Google's "Keyboard shortcuts" link off the map
       clickableIcons={false} // Google's own POIs must not open cards over ours
       gestureHandling="greedy" // one finger pans; this is an app, not an embed
       isFractionalZoomEnabled

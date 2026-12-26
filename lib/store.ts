@@ -1,11 +1,15 @@
 "use client";
 
 import { useSyncExternalStore } from "react";
-import type { Photo, Place, Tag, TagNamespace, Visit } from "./types";
+import { TAG_OPTIONS, type Photo, type Place, type Tag, type TagNamespace, type Visit } from "./types";
 import { SEED_PLACES } from "./seed";
 import { idbAvailable, idbDeletePhoto, idbGetAllPhotos, idbPutPhoto } from "./photoStore";
+import { canPublishVisitPhoto, mayContainGoogleContent, withoutGoogleContent } from "./placeContent";
 import { mergeTags, tagsFromGoogleTypes } from "./googleTags";
 import { dropBlobBackedBytes, mergePhotoHandles } from "./photoMerge";
+import { canWriteLibrary, OWNER_KEY, storedAccount, writeLibrary } from "./libraryStorage";
+import { pendingPhotoRemovals, queuePhotoRemoval, validPhotoRemoval, type PhotoRemovalState } from "./photoRemovals";
+import { joinNotes, type MapsImportPlace } from "./googleMapsImport";
 import "./migrate"; // one-time imhungry.* → wheredoigokeerthan.* key copy — must eval before any read
 
 // ---------------------------------------------------------------------------
@@ -84,10 +88,76 @@ function stripUntouchedSeeds(places: Place[]): { places: Place[]; dropped: boole
   return { places: kept, dropped: kept.length !== places.length };
 }
 
+function storedPlaces(): Place[] {
+  try {
+    const raw = window.localStorage.getItem(KEY);
+    return raw ? stripUntouchedSeeds(JSON.parse(raw) as Place[]).places : [];
+  } catch {
+    return [];
+  }
+}
+
+const placeTime = (p: Place) => p.updatedAt ?? p.createdAt ?? "";
+let photoRemovalState: {
+  account: string; places: Map<string, Set<string>>; retired: Set<string>; namespace?: string;
+} | null = null;
+
+function filterRemovedPhotos(places: Place[]): Place[] {
+  if (typeof window === "undefined") return places;
+  const state = photoRemovalState?.account === storedAccount() ? photoRemovalState : null;
+  let owner: string | null = null;
+  let pending: ReturnType<typeof pendingPhotoRemovals> = [];
+  try {
+    owner = window.localStorage.getItem(OWNER_KEY);
+    if (owner) pending = pendingPhotoRemovals(window.localStorage, owner);
+  } catch { /* local storage is not available */ }
+  if (!state && !pending.length) return places;
+  let changed = false;
+  const cleaned = places.map((p) => {
+    if (!p.photos?.length) return p;
+    const removed = state?.places.get(p.id);
+    const photos = p.photos.filter((ph) => {
+      if (ph.source === "mine" && (removed?.has(ph.id) || state?.retired.has(ph.id) ||
+          pending.some((r) => r.placeId === p.id && r.photoId === ph.id))) return false;
+      const address = state?.retired.size ? ph.blobUrl?.match(/\/([^/]+)\/([^/?#]+)(?:[?#].*)?$/) : null;
+      return !address || !(address[1] === owner || address[1] === state?.namespace) || !state?.retired.has(address[2]);
+    });
+    changed ||= photos.length !== p.photos.length;
+    return photos.length === p.photos.length ? p : { ...p, photos };
+  });
+  return changed ? cleaned : places;
+}
+
+function editTime(p: Place): string {
+  return new Date(Math.max(Date.now(), (Date.parse(placeTime(p)) || 0) + 1)).toISOString();
+}
+
+function mergeStored(places: Place[], stored = storedPlaces()): Place[] {
+  const byId = new Map(stored.map((p) => [p.id, p]));
+  let changed = false;
+  const merged = places.map((p) => {
+    const other = byId.get(p.id);
+    byId.delete(p.id);
+    if (!other) return p;
+    const newest = placeTime(other) > placeTime(p) ? other : p;
+    const photos = mergePhotoHandles(newest.photos ?? [], (newest === other ? p : other).photos ?? []);
+    const same = newest === p && photos === p.photos;
+    changed ||= !same;
+    return same ? p : { ...newest, photos };
+  });
+  return filterRemovedPhotos(changed || byId.size ? [...merged, ...byId.values()] : places);
+}
+
+function currentPlaces(): Place[] {
+  const places = read();
+  return canWriteLibrary() ? mergeStored(places) : places;
+}
+
 function read(): Place[] {
   if (cache) return cache;
   if (typeof window === "undefined") return EMPTY;
 
+  const writable = canWriteLibrary();
   let dropped = false;
   try {
     const raw = window.localStorage.getItem(KEY);
@@ -99,8 +169,14 @@ function read(): Place[] {
         // Corrupt store: preserve the raw string before showing anything else —
         // never let a parse failure silently eat the library.
         try {
-          window.localStorage.setItem(`${KEY}.corrupt.${Date.now()}`, raw);
-          setPersistError("Saved data couldn’t be read — a backup copy was kept. Export it before adding places.");
+          if (mayContainGoogleContent(raw)) {
+            holdCorrupt = true;
+            setPersistError("Saved data couldn’t be read. The original is still on this device. Open /app/recover.");
+          } else {
+            if (!writable) throw new Error("Account changed");
+            window.localStorage.setItem(`${KEY}.corrupt.${Date.now()}`, raw);
+            setPersistError("Saved data couldn’t be read — a backup copy was kept. Export it before adding places.");
+          }
         } catch {
           // No room for the copy. Then the original is the only copy there is,
           // and it is left exactly where it is: persistLS will not write over
@@ -119,6 +195,11 @@ function read(): Place[] {
     cache = [];
   }
 
+  if (writable) {
+    const cleaned = filterRemovedPhotos(cache);
+    dropped ||= cleaned !== cache;
+    cache = cleaned;
+  }
   scheduleInit(dropped);
   return cache;
 }
@@ -161,7 +242,10 @@ export function rederiveTypeTags(places: Place[]): { places: Place[]; changedIds
 function scheduleInit(persistNeeded: boolean) {
   if (initStarted) return;
   initStarted = true;
+  const account = storedAccount();
+  const stillCurrent = () => canWriteLibrary() && account === storedAccount();
   setTimeout(async () => {
+    if (!stillCurrent()) return;
     let changed = persistNeeded;
 
     // Repair untyped places before anything else reads the cache. commit()
@@ -173,14 +257,23 @@ function scheduleInit(persistNeeded: boolean) {
     if (idbAvailable()) {
       try {
         const stored = await idbGetAllPhotos();
+        if (!stillCurrent()) return;
         stored.forEach((_v, k) => idbStored.add(k));
 
         const current = cache ?? [];
+        // An inline copy may have been restored while IndexedDB was offline.
+        // Only matching bytes are safe to drop from the localStorage snapshot.
+        for (const p of current) {
+          for (const ph of p.photos) {
+            if (!stillCurrent()) return;
+            if (ph.source !== "google" && ph.dataUrl && stored.get(ph.id) !== ph.dataUrl) idbStored.delete(ph.id);
+          }
+        }
         let hydratedAny = false;
         const hydrated = current.map((p) => {
           if (!p.photos.length) return p;
           const photos = p.photos.map((ph) => {
-            if (!ph.dataUrl && stored.has(ph.id)) {
+            if (ph.source !== "google" && !ph.dataUrl && stored.has(ph.id)) {
               hydratedAny = true;
               return { ...ph, dataUrl: stored.get(ph.id)! };
             }
@@ -193,9 +286,9 @@ function scheduleInit(persistNeeded: boolean) {
         // succeeds is the photo eligible for stripping from localStorage.
         for (const p of hydrated) {
           for (const ph of p.photos) {
-            if (ph.dataUrl && !idbStored.has(ph.id)) {
+            if (ph.source !== "google" && ph.dataUrl && !idbStored.has(ph.id)) {
               try {
-                await idbPutPhoto(ph.id, ph.dataUrl);
+                await idbPutPhoto(ph.id, ph.dataUrl, stillCurrent);
                 idbStored.add(ph.id);
                 changed = true;
               } catch {
@@ -209,8 +302,8 @@ function scheduleInit(persistNeeded: boolean) {
           // Onto the cache as it is NOW: edits made while the photo store was
           // being read must not be replaced by the snapshot taken before it.
           cache = (cache ?? []).map((p) =>
-            p.photos.some((ph) => !ph.dataUrl && stored.has(ph.id))
-              ? { ...p, photos: p.photos.map((ph) => (!ph.dataUrl && stored.has(ph.id) ? { ...ph, dataUrl: stored.get(ph.id)! } : ph)) }
+            p.photos.some((ph) => ph.source !== "google" && !ph.dataUrl && stored.has(ph.id))
+              ? { ...p, photos: p.photos.map((ph) => (ph.source !== "google" && !ph.dataUrl && stored.has(ph.id) ? { ...ph, dataUrl: stored.get(ph.id)! } : ph)) }
               : p
           );
           visibleMemo = null;
@@ -220,43 +313,46 @@ function scheduleInit(persistNeeded: boolean) {
         /* IDB unavailable (private mode…) — records stay embedded in LS */
       }
     }
-    if (changed) persistLS(cache ?? [], ++persistGen);
+    if (changed) await writeLibrary(() => {
+      if (stillCurrent()) persistLS(cache ?? [], ++persistGen);
+    });
   }, 0);
 }
 
-// Write records to localStorage with IDB-backed photo bytes stripped out.
-//
-// Two attempts, and the second one is the whole point.
-//
-// The first writes what commit() built: records, with bytes dropped for every
-// photo IndexedDB has confirmed. A photo whose IDB write has not landed — or
-// failed — is still carrying its full base64 string here, 200–500KB of it,
-// against a ~5MB localStorage ceiling. Four of those in one sitting is enough
-// to throw, and when setItem throws NOTHING is written: the records live only
-// in memory, look completely fine until the tab reloads, and are gone after it.
-// That is how an evening of places disappears without a single error the person
-// had a chance to act on.
-//
-// So the retry drops every dataUrl, confirmed or not, and re-offers the
-// unconfirmed bytes to IndexedDB on the way past. Photo bytes are recoverable —
-// from IndexedDB, from Blob once sync uploads them, from the camera roll. A
-// place record is recoverable from nowhere. Given a forced choice between the
-// two, this one is not close.
-function persistLS(places: Place[], gen: number) {
+// Keep the inline copy until the photo store or a confirmed link can back it up.
+function persistLS(places: Place[], gen: number, replace = false) {
   // A newer snapshot was handed over while this one waited on the photo store.
   if (gen !== persistGen) return;
+  if (!canWriteLibrary()) {
+    settleWaiters(false, "Account changed");
+    return;
+  }
   if (holdCorrupt) {
     settleWaiters(false, "stored library unreadable");
     return;
   }
-  const serialise = (stripAll: boolean) =>
+  const stored = storedPlaces();
+  const next = replace ? places : mergeStored(places, stored);
+  const published = () => {
+    discardDroppedGooglePhotos(stored, next);
+    if (cache !== next) {
+      cache = next;
+      visibleMemo = null;
+      notify();
+    }
+    writtenGen = gen;
+    settleWaiters(true);
+    persistedListeners.forEach((l) => l());
+  };
+  const serialise = (compact: boolean) =>
     JSON.stringify(
-      places.map((p) =>
+      next.map((p) =>
         p.photos.length
           ? {
               ...p,
               photos: p.photos.map((ph) =>
-                stripAll || idbStored.has(ph.id) ? { ...ph, dataUrl: "" } : ph
+                ph.source !== "google" && (idbStored.has(ph.id) || (compact && ph.blobUrl && !ph.blobPending))
+                  ? { ...ph, dataUrl: "" } : ph
               ),
             }
           : p
@@ -275,9 +371,7 @@ function persistLS(places: Place[], gen: number) {
   try {
     window.localStorage.setItem(KEY, serialise(false));
     setPersistError(null);
-    writtenGen = gen;
-    settleWaiters(true);
-    persistedListeners.forEach((l) => l());
+    published();
     return;
   } catch (e) {
     if (!isQuota(e)) {
@@ -287,7 +381,7 @@ function persistLS(places: Place[], gen: number) {
       settleWaiters(false);
       return;
     }
-    /* too big — fall through and try again without any photo bytes */
+    /* try again with only the bytes still needed on this device */
   }
 
   // One more chance at a home for the bytes about to be stripped. Best effort
@@ -299,11 +393,13 @@ function persistLS(places: Place[], gen: number) {
   // cannot loop this.
   if (idbAvailable()) {
     const offers: Promise<boolean>[] = [];
-    for (const p of places) {
+    const account = storedAccount();
+    const current = () => canWriteLibrary() && account === storedAccount();
+    for (const p of next) {
       for (const ph of p.photos) {
-        if (!ph.dataUrl || idbStored.has(ph.id)) continue;
+        if (ph.source === "google" || !ph.dataUrl || idbStored.has(ph.id)) continue;
         offers.push(
-          idbPutPhoto(ph.id, ph.dataUrl).then(
+          idbPutPhoto(ph.id, ph.dataUrl, current).then(
             () => (idbStored.add(ph.id), true),
             () => false
           )
@@ -311,17 +407,16 @@ function persistLS(places: Place[], gen: number) {
       }
     }
     if (offers.length) {
-      void Promise.all(offers).then((landed) => {
-        if (landed.some(Boolean) && gen === persistGen) persistLS(cache ?? places, ++persistGen);
-      });
+      void Promise.all(offers).then((landed) => writeLibrary(() => {
+        if (landed.some(Boolean) && gen === persistGen && current()) persistLS(cache ?? next, ++persistGen, replace);
+      }));
     }
   }
 
   try {
     window.localStorage.setItem(KEY, serialise(true));
-    writtenGen = gen;
-    settleWaiters(true);
-    persistedListeners.forEach((l) => l());
+    published();
+    // The compact copy may omit a cached external image.
     // Careful with this wording: the retry above re-offers the bytes to
     // IndexedDB but cannot wait for the answer, so "your photos are safe" is a
     // promise this line is not in a position to make. It says what is certainly
@@ -337,47 +432,67 @@ function persistLS(places: Place[], gen: number) {
   }
 }
 
-function commit(next: Place[]) {
-  const prev = cache ?? [];
+function commit(next: Place[], replace = false, previous = cache ?? []) {
+  if (!canWriteLibrary()) return;
+  const account = storedAccount();
+  const current = () => canWriteLibrary() && account === storedAccount();
+  const prev = previous;
+  const prevById = new Map(prev.map((p) => [p.id, p]));
+  const changedIds = next.filter((p) => prevById.get(p.id) !== p).map((p) => p.id);
+  next = next.map((p) => prevById.get(p.id) !== p ? withoutGoogleContent(p) : p);
   cache = next;
   notify();
 
   // Announce locally-changed records (adds, edits, soft-deletes — all still
   // present in `next`) so the sync engine can push them.
-  const prevById = new Map(prev.map((p) => [p.id, p]));
-  const changedIds = next.filter((p) => prevById.get(p.id) !== p).map((p) => p.id);
   if (changedIds.length) localChangeListeners.forEach((l) => l(changedIds));
 
   const gen = ++persistGen;
   void (async () => {
-    if (idbAvailable()) {
-      // New photos → IDB first, then strip from the LS copy.
-      await stashPhotoBytes(next);
-      // Photos that disappeared → clean out of IDB.
-      const nextIds = new Set(next.flatMap((p) => p.photos.map((ph) => ph.id)));
+    const photoStore = idbAvailable();
+    if (photoStore) await stashPhotoBytes(next, current);
+    await writeLibrary(() => {
+      if (!current() || gen !== persistGen) return;
+      persistLS(next, gen, replace);
+      if (!photoStore || writtenGen !== gen) return;
+      const nextIds = new Set((cache ?? next).flatMap((p) => p.photos.map((ph) => ph.id)));
       for (const p of prev) {
         for (const ph of p.photos) {
-          if (!nextIds.has(ph.id) && idbStored.has(ph.id)) {
+          if (ph.source !== "google" && !nextIds.has(ph.id) && idbStored.has(ph.id)) {
             idbStored.delete(ph.id);
-            idbDeletePhoto(ph.id).catch(() => {});
+            idbDeletePhoto(ph.id, current).catch(() => {});
           }
         }
       }
-    }
-    persistLS(next, gen);
+    });
   })();
+}
+
+function discardDroppedGooglePhotos(before: Place[], after: Place[]) {
+  if (!idbAvailable()) return;
+  const kept = new Set(after.flatMap((p) => p.photos.map((ph) => ph.id)));
+  const account = storedAccount();
+  const current = () => canWriteLibrary() && account === storedAccount();
+  for (const place of before) {
+    for (const ph of place.photos) {
+      if (ph.source !== "google" || kept.has(ph.id)) continue;
+      idbStored.delete(ph.id);
+      void idbDeletePhoto(ph.id, current).catch(() => {});
+    }
+  }
 }
 
 // Every photo carrying bytes that the photo store has not confirmed goes there
 // first, so persistLS can leave its bytes out of the localStorage copy. One
 // path for local edits and pulled records alike: a pulled row's bytes skipping
 // this is how 5.7M chars of photos reached a ~5MB localStorage.
-async function stashPhotoBytes(places: Place[]): Promise<void> {
+async function stashPhotoBytes(places: Place[], current: () => boolean): Promise<void> {
   for (const p of places) {
     for (const ph of p.photos) {
-      if (!ph.dataUrl || idbStored.has(ph.id)) continue;
+      if (!current()) return;
+      if (ph.source === "google" || !ph.dataUrl || idbStored.has(ph.id)) continue;
       try {
-        await idbPutPhoto(ph.id, ph.dataUrl);
+        await idbPutPhoto(ph.id, ph.dataUrl, current);
         idbStored.add(ph.id);
       } catch {
         /* stays embedded in LS */
@@ -404,7 +519,7 @@ let visibleMemo: { src: Place[]; out: Place[] } | null = null;
 function readVisible(): Place[] {
   const full = read();
   if (visibleMemo && visibleMemo.src === full) return visibleMemo.out;
-  const out = full.some((p) => p.deletedAt) ? full.filter((p) => !p.deletedAt) : full;
+  const out = full.filter((p) => !p.deletedAt).map(withoutGoogleContent);
   visibleMemo = { src: full, out };
   return out;
 }
@@ -427,7 +542,7 @@ export function usePlace(id: string | null): Place | null {
 // Non-hook read of one place from the in-memory mirror — for async helpers
 // (e.g. enrichment) that need the current record outside React render.
 export function getPlace(id: string): Place | null {
-  return read().find((p) => p.id === id && !p.deletedAt) ?? null;
+  return readVisible().find((p) => p.id === id) ?? null;
 }
 
 // Non-null when the last persist failed (storage full / unreadable store).
@@ -446,7 +561,7 @@ export function addPlace(
     Partial<Pick<Place, "favorite" | "neverAgain" | "visits" | "photos">>
 ): Place {
   const ts = new Date().toISOString();
-  const place: Place = {
+  const place: Place = withoutGoogleContent({
     favorite: false,
     neverAgain: false,
     visits: [],
@@ -455,7 +570,7 @@ export function addPlace(
     id: uid(),
     createdAt: ts,
     updatedAt: ts,
-  };
+  });
   commit([place, ...read()]);
   return place;
 }
@@ -463,8 +578,8 @@ export function addPlace(
 export function updatePlace(id: string, patch: Partial<Place>) {
   // Every edit routes through here (visits, photos, tags, flags, enrichment),
   // so stamping updatedAt once here covers the whole mutation surface.
-  const ts = new Date().toISOString();
-  commit(read().map((p) => (p.id === id ? { ...p, ...patch, updatedAt: ts } : p)));
+  const places = currentPlaces();
+  commit(places.map((p) => p.id === id ? { ...p, ...patch, updatedAt: editTime(p) } : p), false, places);
 }
 
 // Soft delete: the record stays as a tombstone (deletedAt set) so the deletion
@@ -472,16 +587,16 @@ export function updatePlace(id: string, patch: Partial<Place>) {
 // readVisible() hides tombstones from the UI.
 export function removePlace(id: string) {
   const ts = new Date().toISOString();
-  commit(read().map((p) => (p.id === id ? { ...p, deletedAt: ts, updatedAt: ts } : p)));
+  updatePlace(id, { deletedAt: ts });
 }
 
 export function toggleFavorite(id: string) {
-  const p = read().find((x) => x.id === id);
+  const p = currentPlaces().find((x) => x.id === id);
   if (p) updatePlace(id, { favorite: !p.favorite });
 }
 
 export function toggleNeverAgain(id: string) {
-  const p = read().find((x) => x.id === id);
+  const p = currentPlaces().find((x) => x.id === id);
   if (p) updatePlace(id, { neverAgain: !p.neverAgain });
 }
 
@@ -489,31 +604,139 @@ export function setTags(id: string, tags: Tag[]) {
   updatePlace(id, { tags });
 }
 
-// Adding a visit is also the watchlist -> visited transition (append-only history).
-export function addVisit(id: string, visit: Omit<Visit, "id" | "createdAt">): Visit | undefined {
-  const p = read().find((x) => x.id === id);
-  if (!p) return undefined;
-  const v: Visit = { ...visit, id: uid(), createdAt: new Date().toISOString() };
-  updatePlace(id, {
-    status: "visited",
-    visits: [v, ...p.visits],
-    // Your rating tracks your latest take: a rated visit updates it.
-    myRating: visit.rating ?? p.myRating,
-  });
-  return v; // caller can attach a visit-scoped photo to v.id
+interface VisitDraft {
+  visit: Omit<Visit, "id" | "createdAt">;
+  photos: { id: string; dataUrl: string }[];
+  addedTags: Tag[];
+  removedTags: Tag[];
+  ratings: Place["ratings"];
+  spend?: number;
+  verdict: "favorite" | "skip" | null;
+}
+
+// Keep the draft separate until all bytes and the complete visit can be saved.
+// Reread the record after photo I/O so unrelated edits made in the meantime survive.
+export async function saveVisit(placeId: string, draft: VisitDraft, signal: AbortSignal): Promise<void> {
+  const account = storedAccount();
+  const currentAccount = () => canWriteLibrary() && account === storedAccount();
+  const checkAccount = () => {
+    if (!currentAccount()) throw new Error("Account changed. Reload to keep editing.");
+  };
+  checkAccount();
+  if (holdCorrupt) throw new Error("Restore the unreadable library before saving a visit.");
+  const now = new Date().toISOString();
+  const visit = { ...draft.visit, id: uid(), createdAt: now };
+  const photos: Photo[] = draft.photos.map((ph) => ({
+    ...ph, source: "mine", scope: "visit", visitId: visit.id, createdAt: now,
+  }));
+  const staged: string[] = [];
+  try {
+    if (idbAvailable()) {
+      for (const ph of photos) {
+        checkAccount();
+        signal.throwIfAborted();
+        if (idbStored.has(ph.id)) continue;
+        try {
+          await idbPutPhoto(ph.id, ph.dataUrl, currentAccount);
+          idbStored.add(ph.id);
+          staged.push(ph.id);
+        } catch { /* preserve the full image inline if photo storage is unavailable */ }
+      }
+    }
+    // Photos still held inline from a time without photo storage move out first,
+    // or they can leave no room for this visit.
+    if (idbAvailable()) {
+      await stashPhotoBytes(currentPlaces(), currentAccount);
+    }
+    await writeLibrary(() => {
+      checkAccount();
+      signal.throwIfAborted();
+      // Shrink what is stored before writing anything new, tags included.
+      const stored = storedPlaces();
+      if (stored.some((p) => p.photos.some((ph) => ph.dataUrl && idbStored.has(ph.id)))) {
+        window.localStorage.setItem(KEY, slimmed(stored));
+      }
+      const places = currentPlaces();
+      const current = places.find((p) => p.id === placeId && !p.deletedAt);
+      if (!current) throw new Error("This place was removed before the visit could be saved.");
+      const tags = current.tags.filter((t) => !draft.removedTags.some((r) => r.namespace === t.namespace && r.value === t.value));
+      const updated: Place = {
+        ...current, status: "visited", updatedAt: editTime(current),
+        visits: [visit, ...current.visits], photos: [...current.photos, ...photos],
+        tags: mergeTags(tags, draft.addedTags), myRating: visit.rating ?? current.myRating,
+      };
+      if (draft.ratings && Object.keys(draft.ratings).length) updated.ratings = { ...current.ratings, ...draft.ratings };
+      if (draft.spend !== undefined) updated.myBudgetPerPerson = draft.spend;
+      if (draft.verdict) {
+        updated.favorite = draft.verdict === "favorite";
+        updated.neverAgain = draft.verdict === "skip";
+      }
+      const vocab = { ...storedTags() };
+      let vocabChanged = false;
+      for (const { namespace, value } of draft.addedTags) {
+        if (!TAG_OPTIONS[namespace].includes(value) && !vocab[namespace].includes(value)) {
+          vocab[namespace] = [...vocab[namespace], value];
+          vocabChanged = true;
+        }
+      }
+      persistAndPublish(places.map((p) => p.id === placeId ? updated : p), [placeId], vocabChanged ? vocab : null);
+    });
+  } catch (err) {
+    // The draft owns these fresh IDs until a place references them. A late
+    // IDB write after Cancel must not leave an invisible photo on the device.
+    if (!currentAccount()) throw err;
+    const referenced = new Set(currentPlaces().flatMap((p) => p.photos.map((ph) => ph.id)));
+    await Promise.all(staged.filter((id) => !referenced.has(id)).map(async (id) => {
+      idbStored.delete(id);
+      await idbDeletePhoto(id, currentAccount).catch(() => {});
+    }));
+    throw err;
+  }
+}
+
+// Been there, nothing else known: no visit is invented to say so.
+export function markBeen(id: string) {
+  if (getPlace(id)?.status === "watchlist") updatePlace(id, { status: "visited" });
 }
 
 export function addPhoto(id: string, photo: Omit<Photo, "id" | "createdAt">) {
-  const p = read().find((x) => x.id === id);
-  if (!p) return;
+  if (photo.source === "google") return;
+  const p = currentPlaces().find((x) => x.id === id);
+  if (!p || p.deletedAt) return;
   const ph: Photo = { ...photo, id: uid(), createdAt: new Date().toISOString() };
   updatePlace(id, { photos: [...p.photos, ph] });
 }
 
-export function removePhoto(placeId: string, photoId: string) {
-  const p = read().find((x) => x.id === placeId);
-  if (!p) return;
-  updatePlace(placeId, { photos: p.photos.filter((ph) => ph.id !== photoId) });
+export function setVisitPhotoPublic(placeId: string, photoId: string, checked: boolean) {
+  const place = currentPlaces().find((p) => p.id === placeId && !p.deletedAt);
+  const photo = place?.photos.find((ph) => ph.id === photoId);
+  if (!place || !photo || !canPublishVisitPhoto(photo) || (photo.publicOnMap === true) === checked) return;
+  // Always later than the choice it replaces, even if another device's clock ran ahead.
+  const last = Date.parse(photo.publicOnMapAt ?? "") || 0;
+  const publicOnMapAt = new Date(Math.max(Date.now(), last + 1)).toISOString();
+  updatePlace(placeId, { photos: place.photos.map((ph) => ph === photo ? { ...ph, publicOnMap: checked, publicOnMapAt } : ph) });
+}
+
+export async function removePhoto(placeId: string, photoId: string) {
+  const account = storedAccount();
+  try {
+    await writeLibrary(() => {
+      if (!canWriteLibrary() || storedAccount() !== account) return;
+      const places = currentPlaces();
+      const p = places.find((x) => x.id === placeId && !x.deletedAt);
+      const photo = p?.photos.find((ph) => ph.id === photoId);
+      if (!p || !photo) return;
+      const storage = window.localStorage;
+      const owner = storage.getItem(OWNER_KEY);
+      if (owner && photo.source === "mine" && validPhotoRemoval({ placeId, photoId })) {
+        queuePhotoRemoval(storage, owner, { placeId, photoId });
+      }
+      const updated = { ...p, updatedAt: editTime(p), photos: p.photos.filter((ph) => ph.id !== photoId) };
+      commit(places.map((row) => row === p ? updated : row), false, places);
+    });
+  } catch {
+    setPersistError("Couldn’t save — something in your library wouldn’t write. Export a backup now, before adding anything else.");
+  }
 }
 
 // ---- Sync integration -----------------------------------------------------
@@ -545,11 +768,34 @@ export interface RemotePlaceRow {
 // Local photo *bytes* are preserved (server records carry photo metadata only
 // in this phase, so overwriting would drop them). Persists locally but does NOT
 // emit a local change, so merged records aren't pushed back to the server.
-export function applyRemotePlaces(rows: RemotePlaceRow[]): Promise<void> {
-  if (!rows.length) return Promise.resolve();
-  const byId = new Map(read().map((p) => [p.id, p]));
-  let changed = false;
-  for (const remoteRow of rows) {
+export function applyRemotePlaces(rows: RemotePlaceRow[], removals?: PhotoRemovalState): Promise<void> {
+  if (!canWriteLibrary()) return Promise.reject(new Error("Account changed"));
+  if (!rows.length && !removals) return Promise.resolve();
+  const account = storedAccount();
+  if (removals && (removals.removed.length || removals.retired.length)) {
+    if (photoRemovalState?.account !== account) {
+      photoRemovalState = { account, places: new Map(), retired: new Set() };
+    }
+    photoRemovalState.namespace = removals.namespace;
+    for (const { placeId, photoId } of removals.removed) {
+      if (!photoRemovalState.places.has(placeId)) photoRemovalState.places.set(placeId, new Set());
+      photoRemovalState.places.get(placeId)!.add(photoId);
+    }
+    for (const id of removals.retired) photoRemovalState.retired.add(id);
+  }
+  const current = () => canWriteLibrary() && account === storedAccount();
+  const localPlaces = currentPlaces();
+  const byId = new Map(localPlaces.map((p) => [p.id, p]));
+  let changed = localPlaces !== cache;
+  function mergePulledPhotos(photos: Photo[], supplemental: Photo[], pulled: Photo[]): Photo[] {
+    const confirmed = new Map(pulled.filter((ph) => ph.blobUrl).map((ph) => [ph.id, ph.blobUrl]));
+    const merged = mergePhotoHandles(photos, supplemental);
+    if (!merged.some((ph) => ph.blobPending && confirmed.get(ph.id) === ph.blobUrl)) return merged;
+    return merged.map((ph) => ph.blobPending && confirmed.get(ph.id) === ph.blobUrl
+      ? { ...ph, blobPending: undefined } : ph);
+  }
+  for (const incomingRow of rows) {
+    const remoteRow = { ...incomingRow, data: withoutGoogleContent(incomingRow.data) };
     // Bytes a pulled row carries for a photo already in Blob are never taken:
     // they are not in IndexedDB on this device, so persistLS would embed them —
     // 5.7M chars from 8 photos, past the ~5MB localStorage ceiling, which is
@@ -564,21 +810,24 @@ export function applyRemotePlaces(rows: RemotePlaceRow[]): Promise<void> {
       // produced by another device. This metadata is monotonic for a photo id,
       // so enrich matching local photos without reviving remote-only photos or
       // emitting a local edit.
-      const photos = mergePhotoHandles(local.photos, row.data.photos ?? []);
+      const photos = mergePulledPhotos(local.photos, row.data.photos ?? [], row.data.photos ?? []);
       if (photos !== local.photos) {
-        byId.set(row.id, { ...local, photos });
+        byId.set(row.id, withoutGoogleContent({ ...local, photos }));
         changed = true;
       }
       continue;
     }
+    const incoming = row.data.photos ?? [];
+    const photos = mergePulledPhotos(incoming, local?.photos ?? [], incoming);
+    const unresolved = photos.some((ph) => ph.blobPending);
     byId.set(row.id, {
       ...row.data,
       id: row.id,
-      updatedAt: row.updated_at,
+      updatedAt: unresolved ? editTime({ ...row.data, updatedAt: row.updated_at }) : row.updated_at,
       deletedAt: row.deleted_at ?? undefined,
       // The remote list is authoritative when the remote place is newer, but
       // bytes already present on this device are still the cheapest source.
-      photos: mergePhotoHandles(row.data.photos ?? [], local?.photos ?? []),
+      photos,
     });
     changed = true;
   }
@@ -586,9 +835,12 @@ export function applyRemotePlaces(rows: RemotePlaceRow[]): Promise<void> {
   // a failed write finds these rows applied in memory only, and resolving here
   // would let pull move its cursor past records that were never saved. So the
   // shortcut holds only when the newest snapshot has actually been written.
+  const merged = Array.from(byId.values());
+  const cleaned = filterRemovedPhotos(merged);
+  changed ||= cleaned !== merged;
   if (!changed && writtenGen >= persistGen) return Promise.resolve();
   if (changed) {
-    cache = Array.from(byId.values());
+    cache = cleaned;
     visibleMemo = null;
     notify();
   }
@@ -600,8 +852,11 @@ export function applyRemotePlaces(rows: RemotePlaceRow[]): Promise<void> {
   // synchronously, and a waiter added after a failed one would never settle.
   const written = whenWritten(gen);
   void (async () => {
-    if (idbAvailable()) await stashPhotoBytes(snapshot);
-    persistLS(snapshot, gen);
+    if (idbAvailable()) await stashPhotoBytes(snapshot, current);
+    await writeLibrary(() => {
+      if (current()) persistLS(snapshot, gen);
+      else if (gen === persistGen) settleWaiters(false, "Account changed");
+    });
   })();
   // The caller (pull) moves its cursor only once these records are on disk.
   return written;
@@ -609,21 +864,52 @@ export function applyRemotePlaces(rows: RemotePlaceRow[]): Promise<void> {
 
 // Full snapshot including tombstones — what the engine pushes. Non-hook read.
 export function snapshotForSync(): Place[] {
-  return read();
+  return currentPlaces().map(withoutGoogleContent);
 }
 
 // Record a photo's Blob URL after upload — a real change, so it syncs like any
 // edit (the URL is the cross-device handle for the bytes).
-export function setPhotoBlobUrl(placeId: string, photoId: string, blobUrl: string): void {
-  const p = read().find((x) => x.id === placeId);
-  if (!p) return;
-  updatePlace(placeId, { photos: p.photos.map((ph) => (ph.id === photoId ? { ...ph, blobUrl } : ph)) });
+export async function setPhotoBlobUrl(placeId: string, photoId: string, blobUrl: string): Promise<void> {
+  const account = storedAccount();
+  await writeLibrary(() => {
+    if (account !== storedAccount() || !canWriteLibrary()) return;
+    const places = currentPlaces();
+    const p = places.find((row) => row.id === placeId && !row.deletedAt);
+    if (!p?.photos.some((ph) => ph.id === photoId && !ph.blobUrl)) return;
+    const updated = {
+      ...p,
+      updatedAt: editTime(p),
+      photos: p.photos.map((ph) => ph.id === photoId ? { ...ph, blobUrl, blobPending: true } : ph),
+    };
+    persistAndPublish(places.map((row) => row === p ? updated : row), [placeId], null);
+  });
+}
+
+// Account changes keep live local places, with photo links belonging to the new account only.
+export function prepareAccountCopy(dropDeleted: boolean, clearLinks: boolean): void {
+  if (!dropDeleted && !clearLinks) return;
+  const current = currentPlaces();
+  photoRemovalState = null;
+  const live = dropDeleted ? current.filter((p) => !p.deletedAt) : current;
+  const next = clearLinks ? live.map((p) => {
+    if (!p.photos.some((ph) => ph.blobUrl)) return p;
+    return withoutGoogleContent({ ...p, photos: p.photos.map((ph) => ({ ...ph, blobUrl: undefined, blobPending: undefined })) });
+  }) : live;
+  if (next.length !== current.length || next.some((p, i) => p !== current[i])) {
+    window.localStorage.setItem(KEY, slimmed(next));
+    cache = next;
+    visibleMemo = null;
+    writtenGen = ++persistGen;
+    settleWaiters(true);
+    notify();
+  }
 }
 
 // Hydrate a photo's bytes (downloaded from Blob on another device) into the
 // in-memory cache for display. Not persisted or dirtied — the bytes live in IDB
 // (written by the caller) and re-hydrate from there on next boot.
 export function applyRemotePhoto(photoId: string, dataUrl: string): void {
+  if (!canWriteLibrary()) return;
   // Register the id FIRST, and before the `found` check.
   //
   // The caller (downloadPhotos in lib/sync/client.ts) has already written these
@@ -665,19 +951,22 @@ const EMPTY_VOCAB: TagVocab = { type: [], cuisine: [], staple: [], occasion: [],
 let tagCache: TagVocab | null = null;
 const tagListeners = new Set<() => void>();
 
-function readTags(): TagVocab {
-  if (tagCache) return tagCache;
-  if (typeof window === "undefined") return (tagCache = EMPTY_VOCAB);
+function storedTags(): TagVocab {
   try {
     const raw = window.localStorage.getItem(TAG_KEY);
-    tagCache = raw ? { ...EMPTY_VOCAB, ...(JSON.parse(raw) as Partial<TagVocab>) } : EMPTY_VOCAB;
+    return raw ? { ...EMPTY_VOCAB, ...(JSON.parse(raw) as Partial<TagVocab>) } : EMPTY_VOCAB;
   } catch {
-    tagCache = EMPTY_VOCAB;
+    return EMPTY_VOCAB;
   }
-  return tagCache;
+}
+
+function readTags(): TagVocab {
+  canWriteLibrary();
+  return tagCache ??= storedTags();
 }
 
 function commitTags(next: TagVocab) {
+  if (!canWriteLibrary()) return;
   tagCache = next;
   try {
     window.localStorage.setItem(TAG_KEY, JSON.stringify(next));
@@ -697,12 +986,20 @@ export function useCustomTags(): TagVocab {
 }
 
 // Add a custom value to a namespace (normalised, de-duped). Returns the stored value.
+export function normalizeTag(raw: string): string {
+  return raw.trim().toLowerCase().replace(/\s+/g, "-");
+}
+
 export function addCustomTag(ns: TagNamespace, raw: string): string {
-  const value = raw.trim().toLowerCase().replace(/\s+/g, "-");
+  const value = normalizeTag(raw);
   if (!value) return value;
-  const vocab = readTags();
-  if (vocab[ns].includes(value)) return value;
-  commitTags({ ...vocab, [ns]: [...vocab[ns], value] });
+  if (!canWriteLibrary()) return value;
+  const account = storedAccount();
+  void writeLibrary(() => {
+    if (account !== storedAccount() || !canWriteLibrary()) return;
+    const vocab = storedTags();
+    if (!vocab[ns].includes(value)) commitTags({ ...vocab, [ns]: [...vocab[ns], value] });
+  });
   return value;
 }
 
@@ -728,10 +1025,14 @@ export function exportData(): BackupFile {
   };
 }
 
+export const photosNotHere = (places: Place[]) =>
+  places.reduce((n, p) => n + p.photos.filter((ph) => ph.source === "mine" && !ph.dataUrl).length, 0);
+
 // Trigger the browser download of a backup file. Shared by the Backup menu
 // and the quiet export shortcut tucked into the map's attribution disclosure.
-// Returns the place count so the caller can toast it.
-export function downloadBackup(): number {
+// Returns the place count, and how many of the person's own photos have no
+// picture on this device and so are not in the file.
+export function downloadBackup(): { places: number; missing: number } {
   const data = exportData();
   const blob = new Blob([JSON.stringify(data)], { type: "application/json" });
   const a = document.createElement("a");
@@ -739,7 +1040,30 @@ export function downloadBackup(): number {
   a.download = `wheredoigokeerthan-backup-${new Date().toISOString().slice(0, 10)}.json`;
   a.click();
   URL.revokeObjectURL(a.href);
-  return data.places.length;
+  return { places: data.places.length, missing: photosNotHere(data.places) };
+}
+
+// A photo deleted while signed in stays deleted under its own id, on every
+// device. One coming back from a backup is therefore added as a new photo.
+function bringBackPhotos(places: Place[]): Place[] {
+  if (!storedAccount().startsWith("signed-in:")) return places;
+  const here = new Set(currentPlaces().flatMap((p) => p.photos.map((ph) => ph.id)));
+  const byId = new Map(currentPlaces().map((p) => [p.id, p]));
+  return places.map((p) => {
+    const back = (ph: Photo) => ph.source === "mine" && !!ph.dataUrl && !here.has(ph.id);
+    if (!p.photos?.some(back)) return p;
+    return {
+      ...p,
+      updatedAt: editTime(byId.get(p.id) ?? p),
+      photos: p.photos.map((ph) => {
+        if (!back(ph)) return ph;
+        const restored = { ...ph, id: uid(), blobUrl: undefined, blobPending: undefined };
+        delete restored.publicOnMap;
+        delete restored.publicOnMapAt;
+        return restored;
+      }),
+    };
+  });
 }
 
 // Replaces the current library. Throws with a readable message on bad input.
@@ -759,12 +1083,76 @@ export function importData(text: string): number {
   }
   // Importing replaces the library by definition — the explicit way out of a
   // held, unreadable store (see holdCorrupt).
+  if (!canWriteLibrary()) throw new Error("Account changed");
   holdCorrupt = false;
-  commit(b.places as Place[]);
+  commit(bringBackPhotos(b.places as Place[]), true);
   if (b.tags && typeof b.tags === "object") {
     commitTags({ ...EMPTY_VOCAB, ...(b.tags as Partial<TagVocab>) });
   }
   return b.places.length;
+}
+
+// Save a complete local snapshot before announcing it to React or the sync queue.
+// A failed write leaves the prior library and tag vocabulary active.
+const slimmed = (places: Place[]) =>
+  JSON.stringify(places.map((p) => ({ ...p, photos: p.photos.map((ph) =>
+    ph.source !== "google" && idbStored.has(ph.id) ? { ...ph, dataUrl: "" } : ph) })));
+
+export async function addMapsImport(selected: MapsImportPlace[]): Promise<number> {
+  const account = storedAccount();
+  return writeLibrary(() => {
+    if (!canWriteLibrary() || account !== storedAccount()) throw new Error("Account changed");
+    const places = currentPlaces();
+    if (holdCorrupt) throw new Error("Restore your library before importing places.");
+    const visible = places.filter((p) => !p.deletedAt);
+    const added: Place[] = [];
+    const now = new Date().toISOString();
+    for (const row of selected) {
+      const same = findDuplicate(row, visible);
+      if (same) {
+        // The same place in two lists: one pin, with the notes from both.
+        const mine = added.find((p) => p.id === same.id);
+        if (mine) mine.notes = joinNotes(mine.notes, row.notes);
+        continue;
+      }
+      const place: Place = {
+        ...row, id: uid(), status: "watchlist", favorite: false, neverAgain: false,
+        myRating: null, myBudgetPerPerson: null,
+        tags: [], photos: [], visits: [], source: row.googlePlaceId ? "search" : "manual",
+        createdAt: now, updatedAt: now,
+      };
+      visible.push(place);
+      added.push(place);
+    }
+    if (added.length) persistAndPublish([...added, ...places], added.map((p) => p.id), null);
+    return added.length;
+  });
+}
+
+function persistAndPublish(next: Place[], changedIds: string[], vocab: TagVocab | null) {
+  const changed = new Set(changedIds);
+  next = next.map((p) => changed.has(p.id) ? withoutGoogleContent(p) : p);
+  const before = storedPlaces();
+  const storage = window.localStorage;
+  const oldTags = storage.getItem(TAG_KEY);
+  if (vocab) storage.setItem(TAG_KEY, JSON.stringify(vocab));
+  try {
+    storage.setItem(KEY, slimmed(next));
+  } catch (err) {
+    if (vocab && oldTags === null) storage.removeItem(TAG_KEY);
+    else if (vocab && oldTags !== null) storage.setItem(TAG_KEY, oldTags);
+    throw err;
+  }
+  discardDroppedGooglePhotos(before, next);
+  holdCorrupt = false;
+  writtenGen = ++persistGen;
+  settleWaiters(true);
+  cache = next;
+  if (vocab) { tagCache = vocab; tagListeners.forEach((fn) => fn()); }
+  setPersistError(null);
+  notify();
+  localChangeListeners.forEach((fn) => fn(changedIds));
+  for (const fn of persistedListeners) fn();
 }
 
 // Put recovered records back, MERGING rather than replacing.
@@ -779,7 +1167,7 @@ export function importData(text: string): number {
 // sync engine sees it as a local change and pushes it — which is the whole
 // point: these are records that never reached the server.
 export function restorePlaces(found: Place[]): number {
-  if (!found.length) return 0;
+  if (!found.length || !canWriteLibrary()) return 0;
   // The records being put back are salvaged from the very store the hold was
   // protecting; restoring them is the recovery the hold was waiting for.
   holdCorrupt = false;
@@ -845,8 +1233,11 @@ export function findDuplicate(
     const byId = list.find((p) => p.googlePlaceId === candidate.googlePlaceId);
     if (byId) return byId;
   }
-  const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
+  // Letters of any script: an all-Kannada name must not reduce to nothing,
+  // which would match every place nearby.
+  const norm = (s: string) => s.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{M}\p{N}]/gu, "");
   const cn = norm(candidate.name);
+  if (!cn) return null;
   return (
     list.find((p) => {
       if (candidate.googlePlaceId && p.googlePlaceId && p.googlePlaceId !== candidate.googlePlaceId) {

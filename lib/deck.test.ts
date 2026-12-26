@@ -366,23 +366,23 @@ describe("buildDeck — your saved places, from where you are", () => {
     savedDeck(places, query, anchor).map((c) => c.key);
 
   it("demotes a cross-city pin behind anything viable nearby, without dropping it", () => {
-    const jaipur = mk({ ...JAIPUR, googleRating: 4.8 });
-    const local = mk({ googleRating: 4.3 });
+    const jaipur = mk({ ...JAIPUR, myRating: 4.8 });
+    const local = mk({ myRating: 4.3 });
     expect(keys([jaipur, local], {}, GPS)).toEqual([`saved:${local.id}`, `saved:${jaipur.id}`]);
   });
 
   it("scores no distance at all without a verified position", () => {
     // SwipeMode's Bengaluru fallback never reaches here: with no anchor the
     // 4.8 in Jaipur leads on rating, exactly as it did before.
-    const jaipur = mk({ ...JAIPUR, googleRating: 4.8 });
-    const local = mk({ googleRating: 4.3 });
+    const jaipur = mk({ ...JAIPUR, myRating: 4.8 });
+    const local = mk({ myRating: 4.3 });
     expect(keys([local, jaipur])).toEqual([`saved:${jaipur.id}`, `saved:${local.id}`]);
   });
 
   it("adds no second distance term when the lens already carries an area centre", () => {
     // rankPlaces gates at 4km and pays proximity inside; the deck must not
     // charge for the same kilometres again. Same score with and without GPS.
-    const p = mk({ lat: HERE.lat + 0.027, lng: HERE.lng, googleRating: 4.2 }); // ~3km out
+    const p = mk({ lat: HERE.lat + 0.027, lng: HERE.lng, myRating: 4.2 }); // ~3km out
     const lens = { area: "Indiranagar", areaCenter: HERE };
     const [withGps] = savedDeck([p], lens, GPS);
     const [withoutGps] = savedDeck([p], lens);
@@ -396,13 +396,13 @@ describe("buildDeck — your saved places, from where you are", () => {
     // the anchor: 32 + 14. (At 11km the same favourite scores ~39 and the
     // watchlist place still 46 — the discovery bias wins there, by design.)
     const loved = mk({ status: "visited", favorite: true, myRating: 5, lat: HERE.lat + 0.045, lng: HERE.lng });
-    const meh = mk({ googleRating: 4.0 });
+    const meh = mk({ myRating: 4.0 });
     expect(keys([meh, loved], {}, GPS)).toEqual([`saved:${loved.id}`, `saved:${meh.id}`]);
   });
 
   it("gives an unrated place no synthetic quality, while its watchlist and favourite evidence still count", () => {
     const unrated = mk({ googleRating: null, favorite: true }); // 0 + 14 + 12
-    const modest = mk({ googleRating: 3.0 }); // 24 + 14
+    const modest = mk({ myRating: 3.0 }); // 24 + 14
     // rankPlaces alone scores the unrated one 54 (+28 for "unknown ≈ 3.5").
     expect(keys([unrated, modest])).toEqual([`saved:${modest.id}`, `saved:${unrated.id}`]);
     expect(savedDeck([unrated])[0]?.score).toBe(26);
@@ -413,7 +413,7 @@ describe("buildDeck — your saved places, from where you are", () => {
     // fills the empty reasons with "A solid shout", which beside "Unrated" is
     // an endorsement out of thin air. The rated twin keeps it.
     const unrated = mk({ status: "visited", myRating: null, googleRating: null });
-    const rated = mk({ status: "visited", myRating: null, googleRating: 4.1 });
+    const rated = mk({ status: "visited", myRating: 4.1 });
     expect(savedDeck([unrated])[0]?.reasons).toEqual([]);
     expect(savedDeck([rated])[0]?.reasons).toEqual(["A solid shout"]);
   });
@@ -422,7 +422,7 @@ describe("buildDeck — your saved places, from where you are", () => {
   // resolves it, and at its locality's centroid if Google can only do that
   // much — approxLocation either way. Neither is the restaurant's street.
   it("does not read an approximate pin seeded at your own position as 'right here'", () => {
-    const guess = mk({ approxLocation: true, googleRating: 4.0, source: "swiggy" }); // at HERE
+    const guess = mk({ approxLocation: true, myRating: 4.0, source: "swiggy" }); // at HERE
     const [withGps] = savedDeck([guess], {}, GPS);
     const [withoutGps] = savedDeck([guess]);
     expect(withGps?.score).toBe(withoutGps?.score);
@@ -432,8 +432,8 @@ describe("buildDeck — your saved places, from where you are", () => {
 
   it("gives an approximate locality centroid no fine-grained distance penalty", () => {
     const at5km = { lat: HERE.lat + 0.045, lng: HERE.lng };
-    const guess = mk({ ...at5km, approxLocation: true, googleRating: 4.0 });
-    const exact = mk({ ...at5km, googleRating: 4.0 });
+    const guess = mk({ ...at5km, approxLocation: true, myRating: 4.0 });
+    const exact = mk({ ...at5km, myRating: 4.0 });
     const [g] = savedDeck([guess], {}, GPS);
     const [e] = savedDeck([exact], {}, GPS);
     const [unpenalised] = savedDeck([guess]);
@@ -444,8 +444,8 @@ describe("buildDeck — your saved places, from where you are", () => {
 
   it("still demotes an approximate pin that sits in another city", () => {
     // The seed was the city Swiggy searched — right about that much.
-    const jaipur = mk({ ...JAIPUR, approxLocation: true, googleRating: 4.8 });
-    const local = mk({ googleRating: 4.3 });
+    const jaipur = mk({ ...JAIPUR, approxLocation: true, myRating: 4.8 });
+    const local = mk({ myRating: 4.3 });
     expect(keys([jaipur, local], {}, GPS)).toEqual([`saved:${local.id}`, `saved:${jaipur.id}`]);
     const [card] = savedDeck([jaipur], {}, GPS);
     expect(card?.score).toBeCloseTo(4.8 * 8 + 14 - 40, 5); // the cross-city tier, nothing finer
@@ -463,8 +463,8 @@ describe("buildDeck — your saved places, from where you are", () => {
 
 describe("buildDeck — Both", () => {
   it("alternates the two sources' own orders, saved first", () => {
-    const s1 = mk({ googleRating: 4.6 });
-    const s2 = mk({ googleRating: 4.1 });
+    const s1 = mk({ myRating: 4.6 });
+    const s2 = mk({ myRating: 4.1 });
     const n1 = sw({ rating: 4.6 });
     const n2 = sw({ rating: 4.1 });
     const cards = buildDeck({ source: "both", places: [s2, s1], query: {}, swiggy: [n1, n2], seed: 1, seen: new Set() });
@@ -472,8 +472,8 @@ describe("buildDeck — Both", () => {
   });
 
   it("skips seen cards before alternating, and collapses to one source when the other runs out", () => {
-    const s1 = mk({ googleRating: 4.6 });
-    const s2 = mk({ googleRating: 4.1 });
+    const s1 = mk({ myRating: 4.6 });
+    const s2 = mk({ myRating: 4.1 });
     const n1 = sw({ rating: 4.6 });
     const n2 = sw({ rating: 4.1 });
     const n3 = sw({ rating: 4.0 });
@@ -494,7 +494,7 @@ describe("refreshSavedCardPhotos", () => {
   };
 
   it("hydrates a Saved card without changing its rank metadata or a New card", () => {
-    const place = mk({ photos: [photo], googleRating: 4.4 });
+    const place = mk({ photos: [photo], myRating: 4.4 });
     const restaurant = sw({ photo: "https://example.com/new.jpg" });
     const original = buildDeck({
       source: "both",

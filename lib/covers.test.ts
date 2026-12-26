@@ -151,7 +151,7 @@ describe("coverUrl — the photo the card opens on", () => {
   });
 
   it("is the cover photo of a saved place, skipping bytes still hydrating", () => {
-    expect(coverUrl(savedCard([photo("", "mine"), photo("data:g", "google")]))).toBe("data:g");
+    expect(coverUrl(savedCard([photo("", "mine"), photo("data:g", "google")]))).toBeNull();
     expect(coverUrl(savedCard([photo("", "mine")]))).toBeNull();
     expect(coverUrl(savedCard([]))).toBeNull();
   });

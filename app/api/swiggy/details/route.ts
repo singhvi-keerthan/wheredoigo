@@ -4,7 +4,7 @@ import { swiggyFailure, swiggyGate } from "@/lib/swiggy-gate";
 // Active-card enrichment for Swipe Mode. Search stays one cheap catalog call;
 // details are fetched only for the Swiggy card the user is actually looking at.
 export async function POST(request: Request) {
-  const gate = await swiggyGate(request, "swiggy/details");
+  const gate = await swiggyGate(request, "swiggy/details", "account");
   if (gate) return gate;
 
   let body: { restaurant?: SwiggyRestaurant; lat?: number; lng?: number };

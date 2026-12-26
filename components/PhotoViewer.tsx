@@ -1,10 +1,19 @@
 "use client";
 
+import { carouselIndex } from "@/lib/format";
+
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { X, Trash2 } from "lucide-react";
 import type { Photo } from "@/lib/types";
 import { relativeDate } from "@/lib/format";
+import { canPublishVisitPhoto } from "@/lib/placeContent";
+import { setVisitPhotoPublic } from "@/lib/store";
+import { useIsSiteOwner } from "@/lib/sync/client";
+import type { GooglePhotoAuthor } from "@/lib/google";
+import { GooglePhotoCredit } from "./GooglePlaceInfo";
+import { useBack } from "./useBack";
+import { INK_PILL, litPill } from "./placeChrome";
 
 // Full-screen photo view — the swipe card's language, not a bare lightbox.
 // The photo sits on the deck's ink, whole (contain: this is where you see the
@@ -14,6 +23,8 @@ import { relativeDate } from "@/lib/format";
 // here, and only here, as a quiet glass circle.
 export default function PhotoViewer({
   name,
+  placeId,
+  googleAuthors,
   photos,
   startIndex,
   onClose,
@@ -22,6 +33,8 @@ export default function PhotoViewer({
   // The place the photo belongs to; the share view passes none and the foot
   // shows only the count.
   name?: string;
+  placeId?: string;
+  googleAuthors?: GooglePhotoAuthor[];
   photos: Photo[];
   startIndex: number;
   onClose: () => void;
@@ -62,6 +75,8 @@ export default function PhotoViewer({
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
 
+  useBack(photos.length > 0, onClose);
+
   if (photos.length === 0) return null;
   const current = photos[Math.max(0, Math.min(index, photos.length - 1))];
 
@@ -78,7 +93,7 @@ export default function PhotoViewer({
           // `current` undefined — a crash on render.
           const el = e.currentTarget;
           if (!el.clientWidth) return;
-          setIndex(Math.max(0, Math.min(photos.length - 1, Math.round(el.scrollLeft / el.clientWidth))));
+          setIndex(carouselIndex(el.scrollLeft, el.clientWidth, photos.length));
         }}
         className="scroll-quiet flex h-full w-full snap-x snap-mandatory overflow-x-auto"
       >
@@ -118,9 +133,9 @@ export default function PhotoViewer({
               />
             ))}
         </div>
-        {onDelete ? (
+        {onDelete && current.source === "mine" ? (
           <button
-            onClick={() => onDelete(current.id)}
+            onClick={() => { if (window.confirm("Delete this photo? This can’t be undone.")) onDelete(current.id); }}
             aria-label="Delete photo"
             className="press pointer-events-auto grid h-9 w-9 shrink-0 place-items-center rounded-full"
             style={GLASS_CIRCLE}
@@ -144,12 +159,32 @@ export default function PhotoViewer({
         )}
         <p className="mt-1 text-[12px]" style={{ fontFamily: "var(--font-mono)", color: "rgba(255,255,255,0.62)" }}>
           {photos.length > 1 ? `${index + 1} of ${photos.length} · ` : ""}
-          {relativeDate(current.createdAt)}
-          {current.source === "google" ? " · Google" : ""}
+          {current.source === "google" ? (
+            <span className="pointer-events-auto"><GooglePhotoCredit authors={googleAuthors} /></span>
+          ) : relativeDate(current.createdAt)}
         </p>
+        {placeId && canPublishVisitPhoto(current) && <VisitPhotoSwitch placeId={placeId} photo={current} />}
       </div>
     </div>,
     document.body
+  );
+}
+
+function VisitPhotoSwitch({ placeId, photo }: { placeId: string; photo: Photo }) {
+  const isOwner = useIsSiteOwner();
+  if (!isOwner) return null;
+  const checked = photo.publicOnMap === true;
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      onClick={() => setVisitPhotoPublic(placeId, photo.id, !checked)}
+      className="press pointer-events-auto mt-2 px-3 py-1.5 text-[12px]"
+      style={checked ? litPill("var(--accent)") : INK_PILL}
+    >
+      Show on public map
+    </button>
   );
 }
 

@@ -48,26 +48,16 @@ export interface LimitResult {
   ok: boolean;
   count: number;
   limit: number;
+  window?: string; // which window was counted, for refund()
+  retryAfterSec?: number;
 }
 
 // One window's worth of attempts for `bucket`. Returns ok=false once `limit` is
 // exceeded within `windowSec`.
 //
-// By default it FAILS OPEN on a database error, and says so in the log. The alternative —
-// failing closed — turns a Neon blip into a total outage of sync AND Swiggy for
-// everyone, to prevent abuse that is not in progress. The bet is that a limiter
-// outage is short and rare; the log line is what makes it visible if it isn't.
-//
-// `strict` FAILS CLOSED, for the budgets where an uncounted call is the harm
-// itself: metered spend, library sign-ups and key guessing. A production
-// deploy with no database refuses these too; dev and tests are let through.
-export async function rateLimit(
-  bucket: string,
-  limit: number,
-  windowSec: number,
-  { strict = false }: { strict?: boolean } = {}
-): Promise<LimitResult> {
-  if (!sql) return { ok: !strict || process.env.NODE_ENV !== "production", count: 0, limit };
+// A configured counter must accept the count before the request proceeds.
+export async function rateLimit(bucket: string, limit: number, windowSec: number): Promise<LimitResult> {
+  if (!sql) return { ok: process.env.NODE_ENV !== "production", count: 0, limit };
   try {
     await ensure();
     // Window start is computed in SQL (to_timestamp of a floored epoch) so every
@@ -76,32 +66,44 @@ export async function rateLimit(
       insert into rate_limit (bucket, window_start, count)
       values (${bucket}, to_timestamp(floor(extract(epoch from now()) / ${windowSec}) * ${windowSec}), 1)
       on conflict (bucket, window_start) do update set count = rate_limit.count + 1
-      returning count`) as { count: number }[];
-    const count = rows[0]?.count ?? 0;
+      returning count, window_start::text as "window",
+        greatest(1, ceil(extract(epoch from window_start) + ${windowSec} - extract(epoch from clock_timestamp())))::int as wait
+    `) as { count: number; window: string; wait: number }[];
+    const row = rows[0];
+    if (!row) return { ok: false, count: 0, limit };
+    const { count, window, wait } = row;
     // Opportunistic pruning — ~1 call in 200 clears anything older than a day.
     // A cron for this would be a scheduled job to maintain for a table that
     // holds a few hundred rows.
     if (Math.random() < 0.005) {
       await sql`delete from rate_limit where window_start < now() - interval '1 day'`;
     }
-    return { ok: count <= limit, count, limit };
+    return { ok: count <= limit, count, limit, window, retryAfterSec: wait };
   } catch (err) {
-    console.error(`[ratelimit] check failed — FAILING ${strict ? "CLOSED" : "OPEN"}`, { bucket, err: String(err) });
-    return { ok: !strict, count: 0, limit };
+    console.error("[ratelimit] counter unavailable", { bucket: bucket.split(":", 2).join(":"), err: String(err) });
+    return { ok: false, count: 0, limit };
   }
 }
 
-// The guessing budget: how many keys that open NO library one address may
-// present in an hour. One bucket for every route that reveals whether a key is
-// real, so the limit cannot be sidestepped by asking a different one.
-const MISS = { limit: 20, windowSec: 3600 };
-
-export function chargeMiss(request: Request): Promise<LimitResult> {
-  return rateLimit(`sync:miss:${clientIp(request)}`, MISS.limit, MISS.windowSec, { strict: true });
+// Take back one count from the window it was counted in. Best effort: a refund
+// that fails leaves the budget a little smaller until the window ends.
+export async function refund(bucket: string, counted: LimitResult): Promise<void> {
+  if (!sql || !counted.window) return;
+  try {
+    await sql`update rate_limit set count = greatest(count - 1, 0)
+              where bucket = ${bucket} and window_start = ${counted.window}::timestamptz`;
+  } catch (err) {
+    console.error("[ratelimit] refund failed", { err: String(err) });
+  }
 }
 
-export function tooMany(): Response {
-  return Response.json({ error: "rate_limited" }, { status: 429, headers: { "Retry-After": "60" } });
+export function tooMany(result: LimitResult): Response {
+  if (result.retryAfterSec === undefined) {
+    return Response.json({ error: "counter_unavailable" }, { status: 503 });
+  }
+  return Response.json({ error: "rate_limited" }, {
+    status: 429, headers: { "Retry-After": String(result.retryAfterSec) },
+  });
 }
 
 // ---- Token bucket ---------------------------------------------------------
@@ -120,8 +122,7 @@ export function tooMany(): Response {
 // a refused take changes nothing and every lambda agrees on the count.
 //
 // `strict` FAILS CLOSED — a database error refuses the token. That is for the
-// bucket metering calls to Swiggy, where the wrong side to err on is the one
-// that overruns their limit; the guessing guards above stay fail-open.
+// bucket metering calls to Swiggy.
 // With no database configured (dev, the test suite) an in-process bucket runs
 // the same arithmetic: a real limit per instance, not a free pass.
 
@@ -133,7 +134,8 @@ export interface TokenOptions {
 
 export interface TokenResult {
   ok: boolean;
-  retryAfterSec: number; // 0 when ok
+  retryAfterSec: number; // 0 when there is no known wait
+  unavailable?: true;
 }
 
 export function refill(tokens: number, elapsedSec: number, o: TokenOptions): number {
@@ -183,7 +185,7 @@ export async function takeToken(bucket: string, o: TokenOptions): Promise<TokenR
   } catch (err) {
     if (o.strict) {
       console.error("[ratelimit] token take failed — FAILING CLOSED", { bucket, err: String(err) });
-      return { ok: false, retryAfterSec: 5 };
+      return { ok: false, retryAfterSec: 0, unavailable: true };
     }
     console.error("[ratelimit] token take failed — FAILING OPEN", { bucket, err: String(err) });
     return { ok: true, retryAfterSec: 0 };

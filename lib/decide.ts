@@ -1,9 +1,8 @@
 import type { Place, TagNamespace, RatingDimension } from "./types";
-import { isOpenNow } from "./types";
 import { leadRating } from "./format";
 import { distanceKm } from "./geo";
 import { facetVerdict, matchedValue, carriesAny, scoreFacets, type Verdict } from "./facets";
-import { hasWord } from "./words";
+import { hasWord, visitNoteTexts } from "./words";
 
 // ---------------------------------------------------------------------------
 // Decide mode — "help me pick where to go tonight."
@@ -64,10 +63,6 @@ export interface Ranked {
 }
 
 export const EMPTY_QUERY: DecideQuery = { lifecycle: "any" };
-
-// Rough ₹/person per Google price level (Bengaluru-calibrated). Used ONLY as a
-// budget-cap fallback when your own logged spend is unknown.
-const PRICE_LEVEL_EST: Record<number, number> = { 0: 0, 1: 300, 2: 800, 3: 1500, 4: 2500 };
 
 const AREA_MAX_KM = 4;
 
@@ -287,6 +282,7 @@ export const VARIETY_WEIGHT = 8;
 export interface RankOptions {
   now?: Date;
   varietyWeight?: number;
+  openPlaceIds?: ReadonlySet<string>;
 }
 
 // What a place is called when nothing specific spoke for it. Exported because
@@ -315,24 +311,8 @@ export function rankPlaces(
     // Hard negatives — "no bars", "not italian", "nothing too fancy".
     if (isExcluded(p, query)) continue;
 
-    // Budget hard cap. Your logged spend when known; otherwise a rough estimate
-    // from Google's price level — budget asks mostly target watchlist places,
-    // which never have a logged spend, so without the estimate the cap would
-    // no-op exactly where it matters.
-    if (query.maxBudget != null) {
-      const spend =
-        p.myBudgetPerPerson ??
-        (p.googlePriceLevel != null ? PRICE_LEVEL_EST[p.googlePriceLevel] ?? null : null);
-      if (spend != null && spend > query.maxBudget) continue;
-    }
-
-    // Rating floor. Your rating leads once visited, exactly as it does on the
-    // card — asking for 4.0+ shouldn't be answered with Google's opinion of a
-    // place you've been to and scored yourself.
-    if (query.minRating != null) {
-      const lead = leadRating(p);
-      if (lead.value == null || lead.value < query.minRating) continue;
-    }
+    if (query.maxBudget != null && p.myBudgetPerPerson != null && p.myBudgetPerPerson > query.maxBudget) continue;
+    if (query.minRating != null && (p.myRating == null || p.myRating < query.minRating)) continue;
 
     // Area constraint. A geocoded centroid is the stronger signal and wins when
     // it's there: outside ~4km of the asked neighbourhood is a different plan,
@@ -345,19 +325,17 @@ export function rankPlaces(
       if (!areaMatches(p.area, query.area)) continue;
     }
 
-    // Open-now: exclude only when we KNOW the hours and it's shut.
-    const open = isOpenNow(p.openingPeriods, now);
-    if (query.openNow && open === false) continue;
+    if (query.openNow && !opts.openPlaceIds?.has(p.id)) continue;
 
     const reasons: string[] = [];
     let score = 0;
 
-    // Rating leads (your rating once visited, else Google's).
+    // Rank saved places by your rating.
     const r = leadRating(p);
     if (r.value != null) {
       score += r.value * 8;
       if (r.value >= 4.5) {
-        reasons.push(r.mine ? `You rated it ${r.value.toFixed(1)}` : `${r.value.toFixed(1)} on Google`);
+        reasons.push(`You rated it ${r.value.toFixed(1)}`);
       }
     } else {
       score += UNRATED_SAVED_SCORE;
@@ -418,26 +396,24 @@ export function rankPlaces(
     }
 
     // Note/keyword match — the most specific signal there is: it's literally the
-    // reason you saved the place. Matched against your own note + the name +
-    // Google's lowdown (so "pizza" finds a place whose research mentions it).
+    // reason you saved or revisited the place.
     if (query.keywords?.length) {
-      const hay = `${p.notes} ${p.name} ${p.summary ?? ""}`.toLowerCase();
+      const texts = [`${p.notes} ${p.name}`.toLowerCase(), ...visitNoteTexts(p)];
       let hits = 0;
       // Whole words, not substrings. `includes` let "bar" score a barbecue
-      // joint and "work" score anything with "artwork" in its summary, which
+      // joint and "work" score anything with "artwork" in a note, which
       // is the same class of bug the fallback parser was already guarding
       // against — same matcher now, so they cannot disagree.
-      for (const kw of query.keywords) if (kw.length >= 3 && hasWord(hay, kw.toLowerCase())) hits++;
+      for (const kw of query.keywords) {
+        if (kw.length >= 3 && texts.some((text) => hasWord(text, kw.toLowerCase()))) hits++;
+      }
       if (hits) {
         score += Math.min(hits, 3) * 15;
         if (reasons.length < 3) reasons.push("Matches your note");
       }
     }
 
-    if (open === true) {
-      score += 4;
-      if (reasons.length < 3) reasons.push("Open now");
-    }
+    if (query.openNow) reasons.push("Open now");
 
     // Proximity bonus inside the asked area (max +24 at the centroid).
     if (areaDist != null) {

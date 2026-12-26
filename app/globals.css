@@ -36,6 +36,7 @@
   --s-never: oklch(0.6 0.02 265); /* gray — never again */
 
   /* Floating / surface roles from the color system. */
+  --glass-dock: rgba(22, 24, 30, 0.38); /* filters + search on the map (blur 3) */
   --glass: rgba(22, 24, 30, 0.66); /* every floating control (blur 22) */
   --sheet: oklch(0.175 0.006 265); /* solid ink — the detail sheet (never frost) */
   --deck-bg: #06070a; /* the deck: card body AND the ground it sits on, so the
@@ -180,7 +181,7 @@ body {
    own box lands INSIDE the shell — an amber band that cuts across the field the
    moment you tap it and stays there the whole time you type. The caret already
    says a text field has focus; the ring only said it louder, and wrong. */
-:where(a, button, select, summary, [tabindex]):focus-visible {
+:where(a, button, select, summary, [tabindex]:not([tabindex="-1"])):focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
@@ -484,6 +485,19 @@ body {
   to { opacity: 0; }
 }
 
+/* No map behind the controls: see-through ones have nothing to show through to,
+   so they go solid. */
+:root:has([data-place-list]):not(:has([data-map-layer][inert])) {
+  --glass: var(--bg-elevated);
+  --glass-dock: var(--bg-elevated);
+}
+
+/* Nothing of the map provider's sits on the map: no logo, no "Map data" or "Terms". */
+.gm-style .gm-style-cc,
+.gm-style a:has(> div > img[alt="Google"]) {
+  display: none !important;
+}
+
 /* ---- Reduce Transparency ----
    iOS and macOS both ship this switch beside Reduce Motion, and the app was
    answering one and ignoring the other: every floating control is glass at
@@ -494,6 +508,7 @@ body {
 @media (prefers-reduced-transparency: reduce) {
   :root {
     --glass: oklch(0.22 0.006 265);
+    --glass-dock: oklch(0.22 0.006 265);
   }
   [style*="backdrop-filter"],
   [style*="backdropFilter"] {

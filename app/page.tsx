@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import { getPublicLibrary, publicConfigured } from "@/lib/public";
 import PublicShell from "@/components/PublicShell";
 import InstalledAppRedirect from "@/components/InstalledAppRedirect";
+import { publicPlaceSelection } from "@/lib/placeSharing";
 
 // The root — the map Keerthan sends when someone asks him where to go.
 //
@@ -34,7 +35,7 @@ export const metadata: Metadata = {
   robots: { index: true, follow: true },
 };
 
-export default async function SharePage() {
+export default async function SharePage({ searchParams }: { searchParams: Promise<{ place?: string | string[] }> }) {
   if (!publicConfigured) {
     return (
       <main className="grid min-h-dvh place-items-center px-8" style={{ background: "var(--bg-base)" }}>
@@ -46,11 +47,13 @@ export default async function SharePage() {
   }
 
   const { places, updatedAgo } = await getPublicLibrary();
+  const { place } = await searchParams;
+  const initialPlaceId = publicPlaceSelection(places, typeof place === "string" ? place : null);
   return (
     <>
       {/* Old home-screen installs still open "/" — send those to the app. */}
-      <InstalledAppRedirect />
-      <PublicShell places={places} updatedAgo={updatedAgo} />
+      {!initialPlaceId && <InstalledAppRedirect />}
+      <PublicShell places={places} updatedAgo={updatedAgo} initialPlaceId={initialPlaceId} />
     </>
   );
 }

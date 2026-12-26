@@ -1,3 +1,5 @@
+import { libraryId, loginKeysConfigured } from "./loginKeys";
+
 // Shared gates for the API routes: who is calling, are they allowed, and the
 // one place that decides what a log line is permitted to say.
 //
@@ -82,19 +84,19 @@ export function ownerOnly(): Response {
 
 // ---- logging ---------------------------------------------------------------
 
-// The first 8 hex characters of an owner key: enough to tell two libraries apart
-// in a log, useless as a credential (the other 56 characters are still 224 bits).
-// Nothing else in this app may log an owner value.
+// 8 characters of the library's stored id: enough to tell two libraries apart in
+// a log, and not a piece of the key itself, which could be used to check guesses
+// at a password. Nothing else in this app may log an owner value.
 export function ownerTag(owner: string | null): string {
-  return owner ? owner.slice(0, 8) : "anon";
+  if (!owner) return "anon";
+  return (loginKeysConfigured() ? libraryId(owner).slice(3) : owner).slice(0, 8);
 }
 
 // One structured line per interesting event, for Vercel's runtime logs.
 //
 // What is deliberately NOT in here: full owner keys, phrases, bearer tokens,
 // request bodies, place names, notes, photo bytes, and IP addresses. An IP is
-// personal data and this app has no privacy policy that would cover retaining
-// it — the rate limiter keys on one in the database and never writes it out.
+// personal data — the rate limiter keys on one in the database and never writes it out.
 // `detail` is for counts and reasons, never content.
 export function logEvent(route: string, event: string, detail: Record<string, string | number | boolean> = {}): void {
   console.log(JSON.stringify({ at: new Date().toISOString(), route, event, ...detail }));

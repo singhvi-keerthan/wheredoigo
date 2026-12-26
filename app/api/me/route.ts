@@ -1,4 +1,5 @@
-import { crossOrigin, forbidden, isSiteOwner, logEvent } from "@/lib/api-guard";
+import { crossOrigin, forbidden, logEvent } from "@/lib/api-guard";
+import { siteOwnerRequest } from "@/lib/keyGuess";
 
 // "Is the device asking this Keerthan's own?" — a boolean, and nothing else.
 //
@@ -9,12 +10,13 @@ import { crossOrigin, forbidden, isSiteOwner, logEvent } from "@/lib/api-guard";
 // deciding which controls to show. The hash stays on the server; the client sends the owner
 // key it already holds and gets back one bit about itself.
 //
-// A device with no key, or the wrong one, gets `false`. There is nothing here
-// worth guessing for: the answer is one bit and it grants nothing.
+// A device with no key, or the wrong one, gets `false`. That one bit confirms a
+// key, so asking spends from the same guessing budget as signing in.
 
 export async function GET(request: Request) {
   if (crossOrigin(request)) return forbidden();
-  const owner = isSiteOwner(request);
+  const owner = await siteOwnerRequest(request);
+  if (owner instanceof Response) return owner;
   if (owner) logEvent("me", "owner_confirmed");
   return Response.json(
     { owner },

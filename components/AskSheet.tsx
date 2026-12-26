@@ -103,7 +103,7 @@ const BUDGET_CAT: Category = {
 };
 const RATING_CAT: Category = {
   id: "minRating",
-  label: "Rating",
+  label: "Your rating",
   values: [3.5, 4, 4.5].map((n) => ({ value: String(n), label: `${n.toFixed(1)}+` })),
 };
 const STANDARD_CATS: Category[] = [AREA_CAT, CUISINE_CAT, BUDGET_CAT, RATING_CAT];
@@ -236,10 +236,12 @@ async function geocodeQueryArea(q: DecideQuery): Promise<DecideQuery> {
 
 export default function AskSheet({
   open,
+  ratingLabel = "Your rating",
   onClose,
   onApply,
 }: {
   open: boolean;
+  ratingLabel?: string;
   onClose: () => void;
   onApply: (q: DecideQuery, said: string) => void;
 }) {
@@ -249,6 +251,7 @@ export default function AskSheet({
   const [extras, setExtras] = useState<Extras>({});
   const [picker, setPicker] = useState<FilterField | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const pendingAsk = useRef<AbortController | null>(null);
 
   const dirty = useMemo(
     () =>
@@ -281,7 +284,11 @@ export default function AskSheet({
       setPicker(null);
       inputRef.current?.focus();
     }, 60);
-    return () => window.clearTimeout(t);
+    return () => {
+      window.clearTimeout(t);
+      pendingAsk.current?.abort();
+      pendingAsk.current = null;
+    };
   }, [open]);
 
   useEffect(() => {
@@ -309,12 +316,12 @@ export default function AskSheet({
     setPicker(null);
   };
 
-  const parseAsk = async (): Promise<{
+  const parseAsk = async (signal: AbortSignal): Promise<{
     filters: Filters;
     extras: Extras;
     text: string;
     basic: boolean;
-  }> => {
+  } | null> => {
     const text = nl.trim();
     if (!text) return { filters, extras, text, basic: false };
     let q: DecideQuery;
@@ -328,6 +335,7 @@ export default function AskSheet({
         method: "POST",
         headers: { "Content-Type": "application/json", ...ownerHeaders() },
         body: JSON.stringify({ prompt: text }),
+        signal,
       });
       const data = await res.json();
       if (data.query) {
@@ -339,21 +347,25 @@ export default function AskSheet({
     } catch {
       q = parseFallback(text);
     }
+    if (signal.aborted) return null;
     q = await geocodeQueryArea(q);
     const nextFilters = mergeParsed(filters, q);
     const nextExtras = extrasFromParsed(extras, q);
-    setFilters(nextFilters);
-    setExtras(nextExtras);
     return { filters: nextFilters, extras: nextExtras, text, basic };
   };
 
   const apply = async (parseText: boolean) => {
-    if (thinking || !dirty) return;
+    if (pendingAsk.current || !dirty) return;
+    const controller = new AbortController();
+    pendingAsk.current = controller;
     setThinking(true);
     const parsed = parseText
-      ? await parseAsk()
+      ? await parseAsk(controller.signal)
       : { filters, extras, text: nl.trim(), basic: false };
+    if (!parsed || controller.signal.aborted) return;
     const q = await geocodeQueryArea(buildQuery(parsed.filters, parsed.extras));
+    if (controller.signal.aborted) return;
+    pendingAsk.current = null;
     setThinking(false);
     onApply(q, summarize(parsed.filters, parsed.text, parsed.basic));
     onClose();
@@ -433,7 +445,7 @@ export default function AskSheet({
           {STANDARD_CATS.map((cat) => (
             <CatChip
               key={cat.id}
-              cat={cat}
+              cat={cat.id === "minRating" ? { ...cat, label: ratingLabel } : cat}
               value={valueOf(cat.id)}
               isOpen={picker === cat.id}
               onToggle={() => setPicker((p) => (p === cat.id ? null : cat.id))}
@@ -503,7 +515,10 @@ function CatChip({
   onToggle: () => void;
 }) {
   const active = value !== "";
-  const shownLabel = active ? cat.values.find((v) => v.value === value)?.label ?? cat.label : cat.label;
+  const chosen = cat.values.find((v) => v.value === value)?.label;
+  const shownLabel = active && chosen
+    ? cat.id === "minRating" ? `${cat.label} ${chosen}` : chosen
+    : cat.label;
   const highlight = active || isOpen;
   return (
     <button

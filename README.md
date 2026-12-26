@@ -47,7 +47,7 @@ All env vars are optional for local boot.
 | --- | --- |
 | `GOOGLE_PLACES_API_KEY` | Place search, nearby lookup, Maps-link resolution, details refresh, and Google photos. |
 | `ANTHROPIC_API_KEY` | Ask's live natural-language parser in `app/api/decide/route.ts`. |
-| `SWIGGY_MCP_TOKEN` | Live Swiggy Dineout search, details, slots, and free table booking. |
+| `SWIGGY_MCP_TOKEN` | Live Swiggy Dineout search, and details. |
 | `SWIGGY_MCP_URL` | Optional Swiggy MCP endpoint override. Defaults to `https://mcp.swiggy.com/dineout`. |
 | `SYNC_DATABASE_URL` | Neon database for cross-device record sync. |
 | `BLOB_READ_WRITE_TOKEN` | Private Vercel Blob storage for synced own photos and `/go` photo serving. |
@@ -63,7 +63,7 @@ Swiggy search debugging toggles:
 
 ## Swiggy Dineout
 
-Live Swiggy discovery and booking use Swiggy's Builders Club MCP server.
+Live Swiggy discovery uses Swiggy's Builders Club MCP server.
 
 ```bash
 npm run swiggy:auth

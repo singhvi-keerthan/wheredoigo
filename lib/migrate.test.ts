@@ -46,3 +46,34 @@ describe("the imhungry.* rename", () => {
     expect(storage.get("imhungry.places.v1")).toBe("[1]");
   });
 });
+
+it("keeps an explicitly disconnected library disconnected", async () => {
+  storage.set("wheredoigokeerthan.sync.lastOwner", "current");
+  storage.set("imhungry.sync.owner", "earlier");
+  storage.set("imhungry.sync.dirty", '["earlier-place"]');
+  await import("./migrate");
+  expect(storage.get("wheredoigokeerthan.sync.owner")).toBeUndefined();
+  expect(storage.get("wheredoigokeerthan.sync.dirty")).toBeUndefined();
+});
+
+it("only carries forward sync state belonging to the current library", async () => {
+  storage.set("wheredoigokeerthan.sync.owner", "current");
+  storage.set("imhungry.sync.owner", "earlier");
+  storage.set("imhungry.sync.dirty", '["earlier-place"]');
+  await import("./migrate");
+  expect(storage.get("wheredoigokeerthan.sync.owner")).toBe("current");
+  expect(storage.get("wheredoigokeerthan.sync.dirty")).toBeUndefined();
+});
+
+it("copies old place records without Google content and keeps the original", async () => {
+  const legacy = JSON.stringify([{
+    id: "cafe", myRating: 4, googleRating: 4.9, summary: "Reference",
+    photos: [{ id: "own", source: "mine" }, { id: "ref", source: "google" }],
+  }]);
+  storage.set("imhungry.places.v1", legacy);
+  await import("./migrate");
+  expect(JSON.parse(storage.get("wheredoigokeerthan.places.v1")!)).toEqual([
+    { id: "cafe", myRating: 4, photos: [{ id: "own", source: "mine" }] },
+  ]);
+  expect(storage.get("imhungry.places.v1")).toBe(legacy);
+});

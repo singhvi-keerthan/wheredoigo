@@ -1,9 +1,9 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import Image from "next/image";
 import { Search, Plus, Menu, MapPin, TriangleAlert, X, Layers, Map as MapIcon } from "lucide-react";
-import { usePlaces, usePersistError } from "@/lib/store";
+import { markBeen, usePlaces, usePersistError } from "@/lib/store";
 import { displayState, type DisplayState } from "@/lib/types";
 import { cityLabel } from "@/lib/city";
 import MapView from "./MapView";
@@ -14,7 +14,11 @@ import AddPlaceSheet from "./AddPlaceSheet";
 import SwipeMode from "./SwipeMode";
 import PlaceWizard from "./PlaceWizard";
 import MenuSheet from "./MenuSheet";
+import GoogleMapsImportSheet from "./GoogleMapsImportSheet";
 import AskSheet from "./AskSheet";
+import { openPlaceIds } from "@/lib/openNow";
+import { useOpenNow } from "./useOpenNow";
+import { useBack } from "./useBack";
 import { narrowToAsk, type DecideQuery } from "@/lib/decide";
 import BrowseSheet, { type BrowseMode } from "./BrowseSheet";
 import ModeReveal, { BEATS, type RevealSpec } from "./ModeReveal";
@@ -22,8 +26,9 @@ import SignUpSheet, { type SignUpReason } from "./SignUpSheet";
 import LocationNudge from "./LocationNudge";
 import SwiggyRenewLink from "./SwiggyRenewLink";
 import { useSyncStatus, ownerToken } from "@/lib/sync/client";
-import { pushBack } from "@/lib/backStack";
+import { pushBack, watchBack } from "@/lib/backStack";
 import { hasShare, readPendingShare, sharedLink, withoutShare, writePendingShare } from "@/lib/share";
+import { isSharedMapsLink } from "@/lib/mapsLink";
 
 // The app's two ways of looking at the same places. There is no control for
 // this any more: the wordmark IS the toggle, in both modes. Double-tap it or
@@ -68,6 +73,15 @@ const GLASS: CSSProperties = {
   border: "1px solid rgba(255,255,255,0.1)",
   boxShadow: "inset 0 1px 0 rgba(255,255,255,0.08), 0 10px 28px -12px rgba(0,0,0,0.5)",
 };
+// The filters and search over the map: clearer glass, so the map carries on
+// underneath. Less blur than GLASS, which smooths a pale map into a flat slab,
+// and the map dimmed a little so white labels stay readable over it.
+const DOCK_GLASS: CSSProperties = {
+  ...GLASS,
+  background: "var(--glass-dock)",
+  backdropFilter: "blur(3px) saturate(1.4) brightness(0.72)",
+  WebkitBackdropFilter: "blur(3px) saturate(1.4) brightness(0.72)",
+};
 // Solid white action (Decide + Add).
 const WHITE_ACTION: CSSProperties = {
   background: "oklch(0.97 0 0)",
@@ -77,6 +91,43 @@ const WHITE_ACTION: CSSProperties = {
 };
 
 const MASCOT_TIP_KEY = "wheredoigokeerthan.mascotTipSeen.v1";
+
+function markAskHintSeen() {
+  try { localStorage.setItem(MASCOT_TIP_KEY, "1"); } catch { /* storage unavailable */ }
+}
+
+// Only mounted while the map is uncovered and location help isn't using the dock.
+function AskHint() {
+  const [visible, setVisible] = useState(false);
+  useEffect(() => {
+    try { if (localStorage.getItem(MASCOT_TIP_KEY) === "1") return; } catch { /* storage unavailable */ }
+    const timer = window.setTimeout(() => setVisible(true), 3600);
+    return () => clearTimeout(timer);
+  }, []);
+  useEffect(() => {
+    if (!visible) return;
+    const timer = window.setTimeout(() => {
+      markAskHintSeen();
+      setVisible(false);
+    }, 9000);
+    return () => clearTimeout(timer);
+  }, [visible]);
+  if (!visible) return null;
+  return (
+    <div className="animate-rise pointer-events-auto ml-5 mb-2 max-w-[260px] px-3 py-2 text-[12.5px] leading-snug"
+      style={{ ...GLASS, borderRadius: "var(--radius-sm)", color: "oklch(0.94 0 0)" }}>
+      <button
+        onClick={() => { markAskHintSeen(); setVisible(false); }}
+        aria-label="Dismiss Ask hint"
+        className="press float-right ml-2 grid h-5 w-5 place-items-center rounded-full"
+        style={{ background: "rgba(255,255,255,0.1)", color: "oklch(0.84 0.01 260)" }}
+      >
+        <X size={11} strokeWidth={2.5} />
+      </button>
+      Can&apos;t decide? Ask me, or use filters to narrow the map.
+    </div>
+  );
+}
 
 export default function AppShell() {
   const places = usePlaces();
@@ -95,6 +146,7 @@ export default function AppShell() {
   // the leaving half: swipe mode stays mounted while it plays its outro, and
   // tells us when it's safe to drop.
   const [mode, setMode] = useState<AppMode>("map");
+  const [deckModal, setDeckModal] = useState(false);
   const [swipeClosing, setSwipeClosing] = useState(false);
   // Going TO the deck is a reveal, not a mode flip: ModeReveal takes the screen
   // for ~1.9s and the deck mounts inside it. Coming back is a plain 190ms fade —
@@ -293,65 +345,35 @@ export default function AppShell() {
     // means what it meant before. No-op if Back is what closed it.
     releaseDeckBack.current?.();
     releaseDeckBack.current = null;
+    setDeckModal(false);
     setMode("map");
     setSwipeClosing(false);
     setReveal(null);
   };
   const [detailId, setDetailId] = useState<string | null>(null);
-  // Visit-logging form. A fresh watchlist add opens NO form — its details come
-  // from Google and the one-line note is taken on the add sheet. This only opens
-  // for "I've already been here", which logs a retroactive visit in one go.
+  // The map card and capture flow both open the visit draft before changing status.
+  useEffect(() => watchBack(), []);
   const [visitPlaceId, setVisitPlaceId] = useState<string | null>(null);
+  const [visitBeen, setVisitBeen] = useState(false); // opened by "I've already been here"
   const [menuOpen, setMenuOpen] = useState(false); // the menu hub (browse + backup)
+  const [mapsImportOpen, setMapsImportOpen] = useState(false);
   // Ask, on the map. `askQuery` is the parsed sentence; `askSaid` is the
   // sentence itself, kept so the map can say out loud what it is showing you
   // rather than silently hiding two thirds of your pins.
   const [askOpen, setAskOpen] = useState(false);
   const [askQuery, setAskQuery] = useState<DecideQuery | null>(null);
   const [askSaid, setAskSaid] = useState("");
+  const hours = useOpenNow();
+  const { checked: checkedHours, now: checkedAt } = hours;
+  const checkHours = (q: DecideQuery, group: typeof filter) => {
+    const byRail = group === "all" ? places : places.filter((p) => displayState(p) === group);
+    hours.check(q.openNow ? narrowToAsk(byRail, { ...q, openNow: false }, 1).places : null);
+  };
   const [browseMode, setBrowseMode] = useState<BrowseMode | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const [mascotTip, setMascotTip] = useState(false);
-  const [mascotTipShown, setMascotTipShown] = useState(false);
-  const placesLenRef = useRef(places.length);
-
-  useEffect(() => {
-    placesLenRef.current = places.length;
-  });
-
-  const dismissMascotTip = useCallback(() => {
-    setMascotTipShown(false);
-    try {
-      localStorage.setItem(MASCOT_TIP_KEY, "1");
-    } catch {
-      // Private mode: harmless if it shows again next launch.
-    }
-    window.setTimeout(() => setMascotTip(false), 260);
-  }, []);
-
-  useEffect(() => {
-    let seen = false;
-    try {
-      seen = localStorage.getItem(MASCOT_TIP_KEY) === "1";
-    } catch {
-      // Private mode.
-    }
-    if (seen) return;
-    let auto = 0;
-    let revealTip = 0;
-    const t = window.setTimeout(() => {
-      if (placesLenRef.current === 0) return;
-      setMascotTip(true);
-      revealTip = window.setTimeout(() => setMascotTipShown(true), 30);
-      auto = window.setTimeout(dismissMascotTip, 9000);
-    }, 3600);
-    return () => {
-      clearTimeout(t);
-      clearTimeout(auto);
-      clearTimeout(revealTip);
-    };
-  }, [dismissMascotTip]);
+  const mapUncovered = mode === "map" && !reveal && !paletteOpen && !addOpen && !menuOpen &&
+    !askOpen && !browseMode && !detailId && !visitPlaceId && !signUp && !mapsImportOpen;
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -361,8 +383,8 @@ export default function AppShell() {
 
   // Arriving from Android's share sheet (the manifest's share_target sends
   // /app?shared_text=…). Read once, then dropped from the address so a reload
-  // or Back doesn't open the add sheet again. The reel is the part we know;
-  // the name is still yours to find, so the sheet opens on search. Needs the
+  // or Back doesn't open the add sheet again. A Maps link goes in the search
+  // field. A shared reel stays attached while you find the place. Needs the
   // same account gate as every other add — read from storage directly,
   // because on the first render the sync status hasn't booted yet.
   useEffect(() => {
@@ -384,7 +406,8 @@ export default function AppShell() {
         return;
       }
       const open = () => {
-        setAddReel(link);
+        if (isSharedMapsLink(link)) setAddQuery(link);
+        else setAddReel(link);
         setAddOpen(true);
       };
       if (ownerToken()) open();
@@ -423,13 +446,27 @@ export default function AppShell() {
   const asked = useMemo(() => {
     const byRail = filter === "all" ? places : places.filter((p) => displayState(p) === filter);
     if (!askQuery) return { places: byRail, confident: true };
-    return narrowToAsk(byRail, askQuery, 1);
-  }, [places, filter, askQuery]);
-  const visible = asked.places;
+    const matches = narrowToAsk(byRail, { ...askQuery, openNow: false }, 1);
+    if (!askQuery.openNow) return matches;
+    const open = openPlaceIds(checkedHours ?? [], matches.places, checkedAt);
+    return { ...matches, places: matches.places.filter((place) => open.has(place.id)) };
+  }, [places, filter, askQuery, checkedHours, checkedAt]);
+  // The place you picked shows even when the filter hides it, for as long as it
+  // stays picked. The filter itself is left alone.
+  const visible = useMemo(() => {
+    const picked = places.find((p) => p.id === selectedId);
+    return askQuery?.openNow || !picked || asked.places.includes(picked) ? asked.places : [...asked.places, picked];
+  }, [askQuery?.openNow, asked, places, selectedId]);
+  // Back closes the place card. Not while a menu or sheet covers it: Back would
+  // then act on something out of sight.
+  useBack(!!selectedId && onMap && !paletteOpen && !addOpen && !menuOpen && !askOpen && !browseMode && !signUp && !mapsImportOpen,
+    () => setSelectedId(null));
+  // Browse and Swipe open both layers together. Register the page after the card.
+  useBack(!!detailId && places.some((place) => place.id === detailId), () => setDetailId(null));
   const askConfident = asked.confident;
   const selected = useMemo(
-    () => visible.find((p) => p.id === selectedId) ?? null,
-    [visible, selectedId]
+    () => places.find((p) => p.id === selectedId) ?? null,
+    [places, selectedId]
   );
 
   return (
@@ -441,7 +478,10 @@ export default function AppShell() {
           in globals.css): iOS 27 blurs the top edge of an installed web app
           unless something solid sits there. */}
       <div className="app-status-surface" aria-hidden />
-      <MapView places={visible} selectedId={selectedId} onSelect={setSelectedId} />
+      {/* Covered by the deck, so out of reach of the keyboard too. */}
+      <div data-map-layer className="contents" inert={mode === "swipe"}>
+        <MapView places={visible} selectedId={selectedId} onSelect={setSelectedId} />
+      </div>
       <SwiggyRenewLink />
 
       {/* top scrim — light wash so the dark-ink masthead reads over the map */}
@@ -469,6 +509,7 @@ export default function AppShell() {
           two things in it that are actually pressable take their own back. */}
       <header
         ref={headerRef}
+        inert={inDeck && deckModal}
         className={`pointer-events-none fixed inset-x-0 top-0 ${inDeck ? "z-[59]" : "z-10"} px-5 pt-[max(0.9rem,env(safe-area-inset-top))]`}
       >
         <div className="flex items-center justify-between">
@@ -578,7 +619,7 @@ export default function AppShell() {
             <button
               ref={mapPillRef}
               onClick={() => {
-                if (mode === "swipe" && !reveal && !swipeClosing) leaveDeck();
+                if (!swipeClosing) leaveDeck();
               }}
               aria-label="Back to the map"
               className="press pointer-events-auto flex h-9 shrink-0 items-center gap-1.5 rounded-full pl-3 pr-3.5 text-[12.5px] font-semibold"
@@ -598,9 +639,9 @@ export default function AppShell() {
           {onMap && (
             <p ref={countRef} className="text-[11px]" style={{ color: "#5b6470" }}>
               <span style={{ fontFamily: "var(--font-mono)", color: "#16181d", fontWeight: 500 }}>
-                {askQuery ? visible.length : places.length}
+                {askQuery ? asked.places.length : places.length}
               </span>{" "}
-              {(askQuery ? visible.length : places.length) === 1 ? "place" : "places"}
+              {(askQuery ? asked.places.length : places.length) === 1 ? "place" : "places"}
               {askQuery ? (
                 /* An ask is hiding pins, so the line that says what you are
                    looking at has to admit it — and be the way back. No new
@@ -609,6 +650,7 @@ export default function AppShell() {
                   onClick={() => {
                     setAskQuery(null);
                     setAskSaid("");
+                    hours.check(null);
                   }}
                   className="press pointer-events-auto ml-1 inline-flex max-w-[52vw] items-center gap-1 align-middle"
                   style={{ color: "#16181d" }}
@@ -621,6 +663,7 @@ export default function AppShell() {
               ) : (
                 where && ` · ${where}`
               )}
+              {askQuery?.openNow && <span role="status" className="ml-1"> · {hours.label}</span>}
             </p>
           )}
           {/* The "double-tap for the deck" line that used to fade in here is
@@ -647,7 +690,7 @@ export default function AppShell() {
       )}
 
       {/* empty state — real data only; no more sample pins */}
-      {places.length === 0 && !addOpen && (
+      {places.length === 0 && !addOpen && onMap && (
         <div className="pointer-events-none fixed inset-0 z-[5] grid place-items-center px-8">
           <div
             className="pointer-events-auto flex max-w-[320px] flex-col items-center px-6 py-7 text-center"
@@ -685,17 +728,24 @@ export default function AppShell() {
 
       {/* ===================== BOTTOM DOCK — controls in the thumb zone ===================== */}
       {selected ? (
-        <div className="fixed inset-x-0 bottom-0 z-10">
-          <PlaceCard place={selected} onClose={() => setSelectedId(null)} onOpen={() => setDetailId(selected.id)} />
+        <div inert={!onMap || !!reveal || !!visitPlaceId || !!detailId} className="fixed inset-x-0 bottom-0 z-10">
+          <PlaceCard
+            place={selected}
+            onClose={() => setSelectedId(null)}
+            onOpen={() => setDetailId(selected.id)}
+            onLogVisit={() => setVisitPlaceId(selected.id)}
+          />
         </div>
       ) : (
-        <div ref={dockRef} className="fixed inset-x-0 bottom-0 z-10">
+        <div ref={dockRef} inert={!mapUncovered} className="fixed inset-x-0 bottom-0 z-10">
           {/* Says so when there is no location, rather than leaving a map of
               nowhere in particular and no explanation. Sits at the top of the
               dock so it is in the same column as everything else here, and only
               on the map: in swipe mode there is nothing on screen that a
               position would change. */}
-          <LocationNudge />
+          <LocationNudge>
+            {mapUncovered && places.length > 0 && <AskHint />}
+          </LocationNudge>
           {/* filter rail — Decide (white action) + a dark-glass underline tray.
               Same horizontal padding, gap, corner radius and 36px row height
               as the search dock below it, so the two rows read as one dock
@@ -706,32 +756,9 @@ export default function AppShell() {
               more filter and left the busiest corner of the screen with three
               stacked bars in it. */}
           <div className="relative flex items-center gap-2.5 px-[18px] pb-2">
-            {mascotTip && (
-              <div
-                className="pointer-events-auto absolute bottom-full left-5 mb-2 max-w-[260px] px-3 py-2 text-[12.5px] leading-snug"
-                style={{
-                  ...GLASS,
-                  borderRadius: "var(--radius-sm)",
-                  color: "oklch(0.94 0 0)",
-                  opacity: mascotTipShown ? 1 : 0,
-                  transform: mascotTipShown ? "translateY(0)" : "translateY(6px)",
-                  transition: "opacity 0.22s ease, transform 0.22s ease",
-                }}
-              >
-                <button
-                  onClick={dismissMascotTip}
-                  aria-label="Dismiss Ask hint"
-                  className="press float-right ml-2 grid h-5 w-5 place-items-center rounded-full"
-                  style={{ background: "rgba(255,255,255,0.1)", color: "oklch(0.84 0.01 260)" }}
-                >
-                  <X size={11} strokeWidth={2.5} />
-                </button>
-                Can&apos;t decide? Ask me, or use filters to narrow the map.
-              </div>
-            )}
             <button
               onClick={() => {
-                dismissMascotTip();
+                markAskHintSeen();
                 setAskOpen(true);
               }}
               aria-label="Ask"
@@ -758,7 +785,7 @@ export default function AppShell() {
             <div
               className="min-w-0 flex-1"
               style={{
-                ...GLASS,
+                ...DOCK_GLASS,
                 display: "flex",
                 alignItems: "center",
                 justifyContent: "space-between",
@@ -771,7 +798,10 @@ export default function AppShell() {
                 return (
                   <button
                     key={f.key}
-                    onClick={() => setFilter(f.key)}
+                    onClick={() => {
+                      setFilter(f.key);
+                      if (askQuery?.openNow) checkHours(askQuery, f.key);
+                    }}
                     aria-label={f.label}
                     className="press min-w-0 flex-1"
                     style={{
@@ -789,7 +819,7 @@ export default function AppShell() {
                       fontSize: 12.5,
                       letterSpacing: "-0.01em",
                       fontWeight: on ? 600 : 500,
-                      color: on ? "oklch(0.98 0 0)" : "oklch(0.74 0.01 260)",
+                      color: "#fff",
                       whiteSpace: "nowrap",
                     }}
                   >
@@ -811,11 +841,11 @@ export default function AppShell() {
           </div>
 
           {/* search dock — glass search + white add */}
-          <div className="flex items-center gap-2.5 px-[18px] pb-[max(1.9rem,env(safe-area-inset-bottom))]">
+          <div className="flex items-center gap-2.5 px-[18px] pb-[max(18px,env(safe-area-inset-bottom))]">
             <button
               onClick={() => setPaletteOpen(true)}
               className="press flex flex-1 items-center gap-2.5 text-left"
-              style={{ ...GLASS, height: 50, padding: "0 7px", borderRadius: 18, cursor: "text" }}
+              style={{ ...DOCK_GLASS, height: 50, padding: "0 7px", borderRadius: 18, cursor: "text" }}
             >
               <span
                 className="flex shrink-0 items-center justify-center"
@@ -823,7 +853,7 @@ export default function AppShell() {
               >
                 <Search size={17} strokeWidth={2.25} />
               </span>
-              <span className="flex-1" style={{ fontSize: 15, color: "oklch(0.6 0.01 260)", letterSpacing: "-0.01em" }}>
+              <span className="flex-1" style={{ fontSize: 15, color: "#fff", letterSpacing: "-0.01em" }}>
                 Search your places
               </span>
               <kbd
@@ -833,7 +863,7 @@ export default function AppShell() {
                   padding: "0 8px",
                   borderRadius: 7,
                   background: "rgba(255,255,255,0.08)",
-                  color: "oklch(0.62 0.01 260)",
+                  color: "oklch(0.93 0.005 260)",
                   fontSize: 12,
                   fontWeight: 600,
                   marginRight: 6,
@@ -846,9 +876,9 @@ export default function AppShell() {
               onClick={() => gate("add", () => setAddOpen(true))}
               aria-label="Add a place"
               className="press flex shrink-0 items-center justify-center"
-              style={{ ...WHITE_ACTION, width: 50, height: 50, borderRadius: 18, cursor: "pointer" }}
+              style={{ ...WHITE_ACTION, padding: "0 14px", gap: 4, height: 50, borderRadius: 18, cursor: "pointer" }}
             >
-              <Plus size={24} strokeWidth={2.5} />
+              <Plus size={18} strokeWidth={2.5} /> Add
             </button>
           </div>
         </div>
@@ -857,7 +887,7 @@ export default function AppShell() {
       <CommandPalette
         open={paletteOpen}
         onClose={() => setPaletteOpen(false)}
-        onPick={(id) => setSelectedId(id)}
+        onPick={setSelectedId}
         onAddNew={(carry) => {
           setPaletteOpen(false);
           gate("add", () => {
@@ -887,19 +917,28 @@ export default function AppShell() {
             if (opts?.reel === "added") showToast("Already on your map — reel added to it");
             else if (opts?.reel === "kept") showToast("Already on your map — it has a reel, kept that one");
             else if (opts?.duplicate) showToast("Already on your map — opened it");
-            else if (opts?.beenAlready) setVisitPlaceId(id);
+            if (opts?.beenAlready) {
+              setVisitBeen(true);
+              setVisitPlaceId(id);
+            }
           }}
         />
       )}
 
       {visitPlaceId && (
-        <PlaceWizard placeId={visitPlaceId} onClose={() => setVisitPlaceId(null)} />
+        <PlaceWizard key={visitPlaceId} placeId={visitPlaceId} onClose={() => {
+          setVisitPlaceId(null);
+          // "I've already been here", then closed: still been, just no details.
+          if (visitBeen) markBeen(visitPlaceId);
+          setVisitBeen(false);
+        }} onSaved={() => showToast("Visit logged")} />
       )}
 
       <AskSheet
         open={askOpen}
         onClose={() => setAskOpen(false)}
         onApply={(q, said) => {
+          checkHours(q, filter);
           setAskQuery(q);
           setAskSaid(said);
           setSelectedId(null);
@@ -909,6 +948,14 @@ export default function AppShell() {
       {menuOpen && (
         <MenuSheet
           onClose={() => setMenuOpen(false)}
+          onSignIn={() => {
+            setMenuOpen(false);
+            setSignUp("signin");
+          }}
+          onOpenMapsImport={() => {
+            setMenuOpen(false);
+            gate("add", () => setMapsImportOpen(true));
+          }}
           onOpenBrowse={(mode) => {
             setMenuOpen(false);
             setBrowseMode(mode);
@@ -928,9 +975,16 @@ export default function AppShell() {
         />
       )}
 
+      {mapsImportOpen && <GoogleMapsImportSheet onClose={() => {
+        setMapsImportOpen(false);
+        setMenuOpen(true);
+        requestAnimationFrame(() => document.getElementById("maps-import")?.focus());
+      }} onToast={showToast} />}
+
       {browseMode && (
         <BrowseSheet
           mode={browseMode}
+          onBack={() => { setBrowseMode(null); setMenuOpen(true); }}
           onClose={() => setBrowseMode(null)}
           onPick={(id) => {
             setBrowseMode(null);
@@ -979,6 +1033,7 @@ export default function AppShell() {
         <SwipeMode
           entrance={reveal ? "fan" : "deal"}
           mastheadBottom={nameBottom}
+          onModalChange={setDeckModal}
           closing={swipeClosing}
           onRequestClose={leaveDeck}
           onClosed={leaveSwipe}

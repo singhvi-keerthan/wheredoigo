@@ -6,11 +6,12 @@ import { Search, X, Loader2, Navigation2, Plus } from "lucide-react";
 import { usePlaces } from "@/lib/store";
 import { displayState, TAG_OPTIONS, type Place } from "@/lib/types";
 import { stateMeta } from "@/lib/format";
-import { searchPlaces } from "@/lib/places";
+import { areaPosition, newSession, suggestPlaces } from "@/lib/places";
 import { distanceKm, isAreaResult } from "@/lib/geo";
 import { searchBias } from "@/lib/bias";
 import { areaMatches } from "@/lib/decide";
 import { knownAreaFromText } from "@/lib/areas";
+import { visitNoteTexts } from "@/lib/words";
 import { useSheetDrag } from "./useSheetDrag";
 
 // Search across the places you've ALREADY saved — nothing else. Adding lives on
@@ -23,7 +24,7 @@ const ALL_TAG_VALUES = Object.values(TAG_OPTIONS).flat();
 
 // Records the geocode outcome for one exact query so we neither refetch nor let a
 // stale area leak onto a changed query.
-type AreaState = { q: string; hit: { name: string; lat: number; lng: number } | null };
+type AreaState = { q: string; hit: { name: string; lat: number; lng: number } | null; failed: boolean };
 
 export default function CommandPalette({
   open,
@@ -69,13 +70,14 @@ export default function CommandPalette({
     const t = setTimeout(async () => {
       if (!active) return;
       setGeoLoading(true);
-      const { results } = await searchPlaces(trimmed, searchBias(), ctrl.signal);
+      const session = newSession();
+      const { results } = await suggestPlaces(trimmed, session, { center: searchBias(), signal: ctrl.signal, areas: true });
       if (!active || ctrl.signal.aborted) return;
-      // Scan for the first neighbourhood-typed result — Google often ranks a POI
-      // (e.g. "Jayanagar Metro Station") above the locality itself.
       const top = results.find((r) => isAreaResult(r.googleTypes));
-      const hit = top ? { name: top.name, lat: top.lat, lng: top.lng } : null;
-      setArea({ q: trimmed, hit });
+      const at = top ? await areaPosition(top.placeId, session) : null;
+      if (!active) return;
+      const hit = top && at ? { name: top.name, ...at } : null;
+      setArea({ q: trimmed, hit, failed: !!top && !at });
       setGeoLoading(false);
     }, 450);
     return () => {
@@ -100,7 +102,7 @@ export default function CommandPalette({
 
   // Area mode: everything within the radius of the geocoded centroid, nearest
   // first (catches adjacent neighbourhoods, not just an exact name match).
-  const near = activeArea
+  const around = activeArea
     ? places
         .map((p) => ({ p, d: distanceKm(activeArea, { lat: p.lat, lng: p.lng }) }))
         .filter((x) => x.d <= RADIUS_KM)
@@ -111,15 +113,22 @@ export default function CommandPalette({
           .map((p) => ({ p, d: null }))
     : [];
 
-  // Text mode: substring across name / area / address / tag values / note — so
+  // Text mode: substring across name / area / address / tags / notes — so
   // a one-liner like "saw on insta, pizza looked unreal" is found by "pizza".
   const matches = (p: Place) =>
     p.name.toLowerCase().includes(ql) ||
     !!p.area?.toLowerCase().includes(ql) ||
     p.address.toLowerCase().includes(ql) ||
     p.notes.toLowerCase().includes(ql) ||
+    visitNoteTexts(p).some((note) => note.includes(ql)) ||
     p.tags.some((t) => t.value.toLowerCase().includes(ql));
-  const text = trimmed ? places.filter(matches) : places;
+  const inName = (p: Place) => p.name.toLowerCase().includes(ql);
+  const found = trimmed ? places.filter(matches) : places;
+  const text = [...found.filter(inName), ...found.filter((p) => !inName(p))];
+  // An area can be guessed from a few letters ("to" → Richmond Town), so saved
+  // places whose name matches come first and are never hidden by it.
+  const named = around.length ? text.filter(inName) : [];
+  const near = around.filter((x) => !named.includes(x.p));
 
   const fmtDist = (d: number) => (d < 1 ? `${Math.round(d * 1000)} m` : `${d.toFixed(1)} km`);
 
@@ -179,12 +188,18 @@ export default function CommandPalette({
               growing/shrinking list would ride the search field up and down as
               you type. A constant panel height keeps the field dead still. */}
           <Command.List className="scroll-quiet h-[44vh] overflow-y-auto px-3 pb-1 pt-2">
-            {activeAreaName ? (
+            {area?.q === trimmed && area.failed && (
+              <p role="alert" className="py-3 text-center text-sm">Couldn’t open that place.</p>
+            )}
+            {activeAreaName && (around.length > 0 || text.length === 0) ? (
               <>
-                <div className="flex items-center gap-1.5 px-2 pb-1.5 text-[11px] font-semibold uppercase tracking-[0.06em]" style={{ color: "var(--text-tertiary)" }}>
-                  <Navigation2 size={11} /> {activeArea ? "Around" : "In"} {activeAreaName}
-                </div>
-                {near.length === 0 ? (
+                {named.map((p) => <Row key={p.id} place={p} right={stateWord(p)} onPick={pick} />)}
+                {(near.length > 0 || around.length === 0) && (
+                  <div className="flex items-center gap-1.5 px-2 pb-1.5 text-[11px] font-semibold uppercase tracking-[0.06em]" style={{ color: "var(--text-tertiary)" }}>
+                    <Navigation2 size={11} /> {activeArea ? "Around" : "In"} {activeAreaName}
+                  </div>
+                )}
+                {around.length === 0 ? (
                   <p className="px-2 py-6 text-center text-[13px]" style={{ color: "var(--text-tertiary)" }}>
                     Nothing saved around {activeAreaName} yet.
                   </p>
@@ -217,17 +232,7 @@ export default function CommandPalette({
                 )}
               </div>
             ) : (
-              text.map((p) => {
-                const meta = stateMeta(p);
-                return (
-                  <Row
-                    key={p.id}
-                    place={p}
-                    right={displayState(p) === "visited" ? "been" : meta.label.toLowerCase()}
-                    onPick={pick}
-                  />
-                );
-              })
+              text.map((p) => <Row key={p.id} place={p} right={stateWord(p)} onPick={pick} />)
             )}
           </Command.List>
         </Command>
@@ -235,6 +240,8 @@ export default function CommandPalette({
     </div>
   );
 }
+
+const stateWord = (p: Place) => (displayState(p) === "visited" ? "been" : stateMeta(p).label.toLowerCase());
 
 // One compact result row — a single line: state dot · name · area, with a
 // right-aligned label (state, or distance in area mode).
@@ -250,9 +257,9 @@ function Row({ place, right, onPick }: { place: Place; right: string; onPick: (i
       <span className="h-2 w-2 shrink-0 rounded-[2px]" style={{ background: meta.color }} />
       <span className="min-w-0 flex-1 truncate text-[14px]">
         <span style={{ color: "var(--text-primary)" }}>{place.name}</span>
-        {place.area && <span style={{ color: "var(--text-tertiary)" }}> · {place.area}</span>}
+        {place.area && <span style={{ color: "var(--text-secondary)" }}> · {place.area}</span>}
       </span>
-      <span className="shrink-0 text-[11.5px]" style={{ color: "var(--text-tertiary)" }}>
+      <span className="shrink-0 text-[11.5px]" style={{ color: "var(--text-secondary)" }}>
         {right}
       </span>
     </Command.Item>

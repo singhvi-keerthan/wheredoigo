@@ -6,6 +6,9 @@
 import { TAG_OPTIONS, RATING_DIMENSIONS, type TagNamespace, type RatingDimension } from "./types";
 import type { DecideQuery } from "./decide";
 
+// Shared by the route and scripts/eval-decide.ts, so the test grades what ships.
+export const ASK_MODEL = "claude-haiku-5-5";
+
 export const LIFECYCLES = ["any", "watchlist", "visited", "favorites"] as const;
 
 // Every place-tag field, paired with the vocabulary namespace it draws from.

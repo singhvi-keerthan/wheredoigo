@@ -3,6 +3,8 @@
 // records stay in localStorage and the photo bytes live here, keyed by photo id.
 // The store layer (lib/store.ts) is the only consumer; components never see this.
 
+import { knownGooglePhotoIds } from "./recover";
+
 const DB_NAME = "wheredoigokeerthan";
 const LEGACY_DB_NAME = "imhungry"; // pre-rename DB — copied into the new one on first open
 const STORE = "photos";
@@ -63,7 +65,8 @@ function migrateLegacyPhotos(db: IDBDatabase): Promise<void> {
             request(src.getAll()),
           ]);
           const dst = tx(db, "readwrite");
-          await Promise.all(keys.map((k, i) => request(dst.put(values[i], k))));
+          const google = knownGooglePhotoIds();
+          await Promise.all(keys.map((k, i) => google.has(String(k)) ? undefined : request(dst.put(values[i], k))));
         }
       } catch {
         /* non-fatal — see above */
@@ -97,15 +100,17 @@ function committed(t: IDBTransaction): Promise<void> {
   });
 }
 
-export async function idbPutPhoto(id: string, dataUrl: string): Promise<void> {
+export async function idbPutPhoto(id: string, dataUrl: string, current?: () => boolean): Promise<void> {
   const db = await openDb();
+  if (current && !current()) throw new Error("Account changed");
   const store = tx(db, "readwrite");
   store.put(dataUrl, id);
   await committed(store.transaction);
 }
 
-export async function idbDeletePhoto(id: string): Promise<void> {
+export async function idbDeletePhoto(id: string, current?: () => boolean): Promise<void> {
   const db = await openDb();
+  if (current && !current()) return;
   const store = tx(db, "readwrite");
   store.delete(id);
   await committed(store.transaction);
@@ -123,4 +128,33 @@ export async function idbGetAllPhotos(): Promise<Map<string, string>> {
   const out = new Map<string, string>();
   keys.forEach((k, i) => out.set(String(k), String(values[i])));
   return out;
+}
+
+// Run a synchronous library write when this database's read-write transaction
+// gets its turn. Used where the browser does not provide Web Locks.
+export async function withPhotoStoreWrite<T>(apply: () => T): Promise<T> {
+  const db = await openDb().catch(() => null);
+  if (!db) return apply();
+  let ready: IDBRequest<number>;
+  try {
+    ready = tx(db, "readwrite").count();
+  } catch {
+    return apply();
+  }
+  return new Promise((resolve, reject) => {
+    ready.onsuccess = () => {
+      try {
+        resolve(apply());
+      } catch (err) {
+        reject(err);
+      }
+    };
+    ready.onerror = () => {
+      try {
+        resolve(apply());
+      } catch (err) {
+        reject(err);
+      }
+    };
+  });
 }

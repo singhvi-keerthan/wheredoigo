@@ -1,18 +1,19 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { pushBack } from "@/lib/backStack";
+import { useDialogFocus } from "./useDialogFocus";
+import { localCalendarDate } from "@/lib/format";
+
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 import {
   X, ArrowLeft, ArrowRight, Check, Star, ImagePlus, Camera, Trash2,
   Heart, Ban, ChevronLeft, ChevronRight,
 } from "lucide-react";
 import {
   usePlace,
-  updatePlace,
-  addVisit,
-  addPhoto,
-  setTags,
+  saveVisit,
   useCustomTags,
-  addCustomTag,
+  normalizeTag,
 } from "@/lib/store";
 import {
   TAG_OPTIONS,
@@ -33,7 +34,7 @@ import { resizeImage } from "@/lib/image";
 // already-known place stays on the free-form PlaceDetail sheet; this is only
 // for logging a visit, where a form fits.
 
-const today = () => new Date().toISOString().slice(0, 10);
+const today = () => localCalendarDate();
 
 const VISIT_STEPS = ["when", "who", "rating", "spend", "notes", "tags", "photo", "verdict"] as const;
 
@@ -63,27 +64,55 @@ const NOTES_PLACEHOLDER = {
 export default function PlaceWizard({
   placeId,
   onClose,
+  onSaved,
 }: {
   placeId: string;
   onClose: () => void;
+  onSaved?: () => void;
 }) {
   const place = usePlace(placeId);
+  const dialogRef = useDialogFocus<HTMLDivElement>();
+  const saving = useRef<AbortController | null>(null);
+  const [savingVisit, setSavingVisit] = useState(false);
+  const [saveError, setSaveError] = useState("");
+  const [preparing, setPreparing] = useState(0);
+  useEffect(() => () => saving.current?.abort(), []);
+  // Removed on another device mid-form: nothing left to log against.
+  const gone = !place;
+  const closeGone = useEffectEvent(() => {
+    saving.current?.abort();
+    onClose();
+  });
+  useEffect(() => {
+    if (gone) closeGone();
+  }, [gone]);
   const customTags = useCustomTags();
   const uploadRef = useRef<HTMLInputElement>(null);
   const cameraRef = useRef<HTMLInputElement>(null);
 
   const steps = VISIT_STEPS;
   const [step, setStep] = useState(0);
+  // One history entry per step, so the phone's Back walks the form the way its
+  // own arrow does and only closes it from the first step.
+  const stepEntries = useRef<(() => void)[]>([]);
+  useEffect(() => {
+    const entries = stepEntries.current;
+    return () => { while (entries.length) entries.pop()?.(); };
+  }, []);
+  const stepBack = () => {
+    setSaveError("");
+    setStep((s) => Math.max(0, s - 1));
+  };
 
   // Draft — everything is held locally and committed on submit.
-  const [draftTags, setDraftTags] = useState<Tag[]>(() => place?.tags ?? []);
-  const [photos, setPhotos] = useState<string[]>([]);
-  const [vDate, setVDate] = useState(today());
+  const [initialTags] = useState<Tag[]>(() => place?.tags ?? []);
+  const [draftTags, setDraftTags] = useState(initialTags);
+  const [photos, setPhotos] = useState<{ id: string; dataUrl: string }[]>([]);
+  const [initialDate] = useState(today);
+  const [vDate, setVDate] = useState(initialDate);
   const [vWho, setVWho] = useState("");
   const [vRating, setVRating] = useState<number | null>(null);
-  const [subRatings, setSubRatings] = useState<Partial<Record<RatingDimension, number>>>(
-    () => place?.ratings ?? {}
-  );
+  const [subRatings, setSubRatings] = useState<Partial<Record<RatingDimension, number>>>({});
   const [vSpend, setVSpend] = useState("");
   const [vNotes, setVNotes] = useState("");
   // Final verdict — optionally files the place under Favorites or Skip on submit.
@@ -91,50 +120,89 @@ export default function PlaceWizard({
 
   const key = steps[step];
   const last = step === steps.length - 1;
-
-  const commitVisit = () => {
-    if (!place) return;
-    const v = addVisit(place.id, {
-      visitedOn: vDate,
-      whoWith: vWho.trim(),
-      notes: vNotes.trim(),
-      rating: vRating,
-    });
-    if (v) {
-      for (const dataUrl of photos) {
-        addPhoto(place.id, { dataUrl, source: "mine", scope: "visit", visitId: v.id });
-      }
+  const missingFrom = (tags: Tag[], other: Tag[]) => tags.filter((t) =>
+    !other.some((v) => v.namespace === t.namespace && v.value === t.value));
+  const addedTags = missingFrom(draftTags, initialTags);
+  const removedTags = missingFrom(initialTags, draftTags);
+  const dirty = Boolean(vDate !== initialDate || vWho || vRating !== null || Object.keys(subRatings).length ||
+    vSpend || vNotes || verdict || addedTags.length || removedTags.length || photos.length || preparing);
+  const closeDraft = () => {
+    if (dirty && !window.confirm("Discard this visit?")) return false;
+    saving.current?.abort();
+    onClose();
+    return true;
+  };
+  const cancelDraft = useEffectEvent(closeDraft);
+  useEffect(() => {
+    let active = true;
+    let release = pushBack(onBack);
+    function onBack() {
+      if (!cancelDraft()) queueMicrotask(() => { if (active) release = pushBack(onBack); });
     }
-    const patch: Partial<NonNullable<typeof place>> = {};
-    if (vSpend.trim()) patch.myBudgetPerPerson = Math.round(+vSpend) || null;
-    // Private sub-ratings (assistant-only) — merge onto whatever's there.
-    if (Object.keys(subRatings).length) patch.ratings = { ...place.ratings, ...subRatings };
-    // Verdict → file it. Favorite and Skip are mutually exclusive flags here;
-    // leaving it unset touches neither (stays a plain "been").
-    if (verdict === "favorite") { patch.favorite = true; patch.neverAgain = false; }
-    else if (verdict === "skip") { patch.neverAgain = true; patch.favorite = false; }
-    // Tags may have been adjusted on the "tags" step.
-    setTags(place.id, draftTags);
-    if (Object.keys(patch).length) updatePlace(place.id, patch);
+    return () => { active = false; release(); };
+  }, []);
+  useEffect(() => {
+    if (!dirty) return;
+    const onLeave = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = true; };
+    window.addEventListener("beforeunload", onLeave);
+    return () => window.removeEventListener("beforeunload", onLeave);
+  }, [dirty]);
+
+  const validSpend = () => {
+    if (!vSpend.trim() || (Number.isFinite(Number(vSpend)) && Number(vSpend) >= 0)) return true;
+    setSaveError("Enter zero or a positive amount.");
+    return false;
   };
 
-  // A half-logged visit is meaningless, so closing cancels it.
-  const submit = () => {
-    commitVisit();
+  const submit = async () => {
+    if (saving.current || preparing || !place || !validSpend()) return;
+    const controller = new AbortController();
+    saving.current = controller;
+    setSavingVisit(true);
+    setSaveError("");
+    try {
+      await saveVisit(place.id, {
+        visit: { visitedOn: vDate, whoWith: vWho.trim(), notes: vNotes.trim(), rating: vRating },
+        photos, ratings: subRatings, verdict,
+        spend: vSpend.trim() ? Math.round(Number(vSpend)) : undefined,
+        addedTags, removedTags,
+      }, controller.signal);
+    } catch {
+      if (!controller.signal.aborted) {
+        setSaveError("Couldn’t save this visit. Your draft is still here, so you can try again. If it keeps failing, free up space on this device.");
+        setSavingVisit(false);
+        saving.current = null;
+      }
+      return;
+    }
+    onSaved?.();
     onClose();
   };
 
-  const next = () => (last ? submit() : setStep((s) => s + 1));
-  const back = () => setStep((s) => Math.max(0, s - 1));
+  const next = () => {
+    if (preparing || saving.current) return;
+    if (key === "spend" && !validSpend()) return;
+    setSaveError("");
+    if (last) return void submit();
+    setStep((s) => Math.min(steps.length - 1, s + 1));
+    stepEntries.current.push(pushBack(() => {
+      stepEntries.current.pop();
+      stepBack();
+    }));
+  };
+  const back = () => {
+    stepEntries.current.pop()?.();
+    stepBack();
+  };
 
   // Enter advances — but only from "empty" focus (chips / rating / photo).
   // Inside a text field Enter belongs to that field (newline, or committing a
   // new tag), so never hijack it there.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-      const inField = e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement;
-      if (e.key === "Enter" && !inField) {
+      if (e.key === "Escape") { closeDraft(); return; }
+      const control = e.target instanceof Element && e.target.closest("button, input, textarea, select, a");
+      if (e.key === "Enter" && !control && !e.defaultPrevented) {
         e.preventDefault();
         next();
       }
@@ -148,14 +216,19 @@ export default function PlaceWizard({
   const onFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files ?? []);
     e.target.value = "";
+    if (!files.length) return;
+    setPreparing((n) => n + 1);
+    setSaveError("");
     for (const file of files) {
       try {
         const dataUrl = await resizeImage(file);
-        setPhotos((prev) => [...prev, dataUrl]);
+        const id = typeof crypto.randomUUID === "function" ? crypto.randomUUID() : Math.random().toString(36).slice(2);
+        setPhotos((prev) => [...prev, { id, dataUrl }]);
       } catch {
-        /* ignore bad image */
+        setSaveError("Couldn’t read a selected photo. Choose it again or continue without it.");
       }
     }
+    setPreparing((n) => n - 1);
   };
 
   if (!place) return null;
@@ -176,9 +249,14 @@ export default function PlaceWizard({
   const pct = ((step + 1) / steps.length) * 100;
 
   return (
-    <div className="fixed inset-0 z-50" style={{ background: "rgba(6,7,10,0.72)" }} onClick={onClose}>
+    <div className="fixed inset-0 z-50" style={{ background: "rgba(6,7,10,0.72)" }} onClick={closeDraft}>
       <div
-        className="absolute inset-x-0 bottom-0 flex flex-col"
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label={`Log a visit to ${place.name}`}
+        tabIndex={-1}
+        className="absolute inset-x-0 bottom-0 flex flex-col outline-none"
         style={{
           height: "94dvh",
           background: "var(--sheet)",
@@ -201,7 +279,7 @@ export default function PlaceWizard({
               {step + 1}/{steps.length}
             </span>
             <button
-              onClick={onClose}
+              onClick={closeDraft}
               aria-label="Close"
               className="press grid h-7 w-7 place-items-center rounded-full"
               style={{ background: "var(--bg-elevated)", color: "var(--text-tertiary)" }}
@@ -215,7 +293,7 @@ export default function PlaceWizard({
         </div>
 
         {/* body — one question */}
-        <div key={key} className="animate-rise scroll-quiet flex-1 overflow-y-auto px-5 pt-5">
+        <div key={key} inert={savingVisit} className="animate-rise scroll-quiet flex-1 overflow-y-auto px-5 pt-5">
           <h1
             className="text-[27px] leading-[1.08] tracking-[-0.01em]"
             style={{ fontFamily: "var(--font-serif)", color: "var(--text-primary)" }}
@@ -237,11 +315,11 @@ export default function PlaceWizard({
                       {ns}
                     </p>
                     <ChipMulti
-                      options={Array.from(new Set([...TAG_OPTIONS[ns], ...customTags[ns]]))}
+                      options={Array.from(new Set([...TAG_OPTIONS[ns], ...customTags[ns], ...draftTags.filter((t) => t.namespace === ns).map((t) => t.value)]))}
                       isOn={(v) => tagOn(ns, v)}
                       onToggle={(v) => toggleTag(ns, v)}
                       onAdd={(raw) => {
-                        const v = addCustomTag(ns, raw);
+                        const v = normalizeTag(raw);
                         if (v && !tagOn(ns, v)) toggleTag(ns, v);
                       }}
                     />
@@ -279,7 +357,7 @@ export default function PlaceWizard({
                           {RATING_LABELS[dim]}
                         </span>
                         <Stars
-                          value={subRatings[dim] ?? null}
+                          value={subRatings[dim] ?? place.ratings?.[dim] ?? null}
                           onSet={(n) => setSubRatings((s) => ({ ...s, [dim]: n }))}
                           size={22}
                         />
@@ -296,6 +374,7 @@ export default function PlaceWizard({
                 <input
                   autoFocus
                   type="number"
+                  min={0}
                   inputMode="numeric"
                   value={vSpend}
                   onChange={(e) => setVSpend(e.target.value)}
@@ -323,13 +402,13 @@ export default function PlaceWizard({
               <div>
                 {photos.length > 0 && (
                   <div className="scroll-quiet mb-2.5 flex gap-2 overflow-x-auto pb-1">
-                    {photos.map((src, i) => (
+                    {photos.map((photo, i) => (
                       <div
-                        key={i}
+                        key={photo.id}
                         className="relative shrink-0 overflow-hidden"
                         style={{ width: 128, height: 160, borderRadius: "var(--radius-sm)", background: "var(--bg-elevated)" }}
                       >
-                        <img src={src} alt="" className="h-full w-full object-cover" />
+                        <img src={photo.dataUrl} alt="" className="h-full w-full object-cover" />
                         <button
                           onClick={() => setPhotos((prev) => prev.filter((_, j) => j !== i))}
                           aria-label="Remove photo"
@@ -379,10 +458,12 @@ export default function PlaceWizard({
           className="shrink-0 border-t px-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] pt-3"
           style={{ borderColor: "var(--ink-line)" }}
         >
+          {saveError && <p role="alert" className="mb-2 text-sm">{saveError}</p>}
           <div className="flex items-center gap-2.5">
             {step > 0 && (
               <button
                 onClick={back}
+                disabled={savingVisit}
                 className="press grid h-12 w-12 shrink-0 place-items-center"
                 style={{ borderRadius: "var(--radius-chip)", border: "1px solid var(--border-strong)", color: "var(--text-secondary)" }}
                 aria-label="Back"
@@ -390,15 +471,26 @@ export default function PlaceWizard({
                 <ArrowLeft size={18} strokeWidth={2.25} />
               </button>
             )}
+            {!last && (
+              <button
+                onClick={() => void submit()}
+                disabled={!!preparing || savingVisit}
+                className="press flex shrink-0 items-center justify-center px-5 text-[15px] font-semibold"
+                style={{ height: 48, borderRadius: "var(--radius-chip)", border: "1px solid var(--border-strong)", color: "var(--text-primary)" }}
+              >
+                Save now
+              </button>
+            )}
             <button
               onClick={next}
+              disabled={!!preparing || savingVisit}
               className="press flex flex-1 items-center justify-center gap-2 text-[15px] font-bold"
               style={{ height: 48, borderRadius: "var(--radius-chip)", background: "oklch(0.97 0 0)", color: "oklch(0.16 0.006 260)" }}
             >
-              {last ? (
+              {preparing ? "Preparing photos…" : savingVisit ? "Saving visit…" : last ? (
                 <>
                   <Check size={17} strokeWidth={2.75} />
-                  Log visit
+                  Save now
                 </>
               ) : (
                 <>
@@ -463,7 +555,7 @@ function ChipMulti({
           onChange={(e) => setVal(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === "Enter") { e.preventDefault(); commit(); }
-            if (e.key === "Escape") { setVal(""); setAdding(false); }
+            if (e.key === "Escape") { e.stopPropagation(); setVal(""); setAdding(false); }
           }}
           onBlur={commit}
           placeholder="new tag"

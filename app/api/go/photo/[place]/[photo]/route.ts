@@ -1,29 +1,13 @@
-import { publicOwner, rawPublicPlace } from "@/lib/public";
+import { ownsPhotoPath } from "@/lib/loginKeys";
+import { publicOwner, rawPublicPhoto } from "@/lib/public";
 
-// Photo bytes for the share view (/go), addressed by place + photo id.
-//
-// The private Blob store has no public URL, and /api/photo — the app's own
-// reader — demands the passphrase bearer, which a visitor does not have and
-// must never be given. So this route is the one public door to the bytes, and
-// it is deliberately narrow: the caller names an id, never a URL, and the
-// server resolves it against PUBLIC_OWNER_HASH's records only. There is no
-// input that can point it at another owner's blob.
-//
-//   GET /api/go/photo/<placeId>/<photoId>
-//
-// Path segments rather than a query string so next/image can allowlist it
-// exactly (images.localPatterns with search: "") instead of being opened up to
-// every query string on the route.
-
-// An hour, not a year. Long enough that a shared link's second load is free,
-// short enough that a photo Keerthan deletes stops being served to strangers
-// the same afternoon.
-const CACHE = "public, max-age=3600, stale-while-revalidate=86400";
+// Recheck publication on each image request.
+const CACHE = "no-store";
 
 const TOKEN = process.env.BLOB_READ_WRITE_TOKEN;
 
 function notFound() {
-  return Response.json({ error: "not_found" }, { status: 404 });
+  return Response.json({ error: "not_found" }, { status: 404, headers: { "Cache-Control": CACHE } });
 }
 
 export async function GET(
@@ -35,8 +19,7 @@ export async function GET(
   const { place: placeId, photo: photoId } = await ctx.params;
   if (!placeId || !photoId) return notFound();
 
-  const place = await rawPublicPlace(placeId);
-  const photo = place?.photos?.find((ph) => ph.id === photoId);
+  const photo = await rawPublicPhoto(placeId, photoId);
   if (!photo) return notFound();
 
   // Own photo: bytes are in private Blob. The path check is belt-and-braces —
@@ -50,11 +33,11 @@ export async function GET(
     } catch {
       return notFound();
     }
-    if (!path.startsWith(`/${publicOwner}/`)) return notFound();
+    if (!ownsPhotoPath(path, publicOwner)) return notFound();
     try {
       // Same read the app's own /api/photo does — a private blob is readable
       // with the store token on the Authorization header.
-      const res = await fetch(photo.blobUrl, { headers: { Authorization: `Bearer ${TOKEN}` } });
+      const res = await fetch(photo.blobUrl, { cache: "no-store", headers: { Authorization: `Bearer ${TOKEN}` } });
       if (!res.ok) return notFound();
       return new Response(res.body, {
         headers: {
@@ -67,9 +50,7 @@ export async function GET(
     }
   }
 
-  // Google photo: fetched once at save time and stored as base64 on the record
-  // (lib/places.ts), so serving it costs no Places quota — and decoding it here
-  // keeps a multi-hundred-KB data URL out of the page's HTML.
+  // An own photo can still be inline while it is waiting for upload.
   const m = /^data:([^;,]+);base64,(.+)$/.exec(photo.dataUrl ?? "");
   if (!m) return notFound();
   return new Response(Buffer.from(m[2], "base64"), {

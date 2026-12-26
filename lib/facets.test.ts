@@ -4,13 +4,12 @@ import { narrowToAsk } from "./decide";
 import { tagsFromGoogleTypes } from "./googleTags";
 import type { Place } from "./types";
 
-// Places exactly as the app creates them from a Google search: tags come only
-// from tagsFromGoogleTypes, nothing hand-set. This is the shape that made the
+// Places with auto-derived tags and optional personal notes. This is the shape that made the
 // old hard gate return zero pins for every ask.
 const mk = (
   name: string,
   gtypes: string[],
-  summary = "",
+  description = "",
   notes = "",
   extra: Partial<Place> = {}
 ): Place =>
@@ -25,14 +24,13 @@ const mk = (
     neverAgain: false,
     tags: tagsFromGoogleTypes(gtypes),
     visits: [],
-    notes,
+    notes: [description, notes].filter(Boolean).join(" "),
     photos: [],
     myRating: null,
     googleRating: 4.4,
     myBudgetPerPerson: null,
     googlePriceLevel: 2,
     googleTypes: gtypes,
-    summary,
     source: "manual",
     enrichedAt: null,
     createdAt: "2026-01-01T00:00:00.000Z",
@@ -169,7 +167,7 @@ describe("narrowToAsk — the map never comes back empty by accident", () => {
     expect(places.map((p) => p.name)).toEqual(["Toit"]);
   });
 
-  it("finds a dish through the summary when no staple tag exists", () => {
+  it("finds a dish through personal notes when no staple tag exists", () => {
     const { places, confident } = narrowToAsk(ALL, { lifecycle: "any", staples: ["biryani"] }, 1);
     expect(confident).toBe(true);
     expect(places.map((p) => p.name)).toEqual(["Meghana Foods"]);
@@ -194,4 +192,9 @@ describe("narrowToAsk — the map never comes back empty by accident", () => {
     expect(confident).toBe(true);
     expect(places).toHaveLength(ALL.length);
   });
+});
+
+it("ignores a legacy Google summary as a facet signal", () => {
+  const place = { ...mk("Cafe", []), summary: "Rooftop terrace" };
+  expect(facetVerdict(place, "vibe", ["rooftop"])).toBeNull();
 });

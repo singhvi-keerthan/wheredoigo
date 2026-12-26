@@ -1,9 +1,9 @@
 "use client";
 
 import type { CSSProperties } from "react";
-import { Star, MapPin, MapPinOff, Clock, Play } from "lucide-react";
-import { openStatus, type Place } from "@/lib/types";
-import { leadPrice, leadRating, stateMeta, hoursPill, referenceSourceLabel } from "@/lib/format";
+import { Star, MapPin, MapPinOff, Play } from "lucide-react";
+import type { Place } from "@/lib/types";
+import { leadPrice, leadRating, stateMeta } from "@/lib/format";
 import PlaceGlyph from "./PlaceGlyph";
 
 // The sheets' vocabulary — the map's chrome, continued onto ink.
@@ -49,27 +49,12 @@ export function StateDisc({ place, size = 44 }: { place: Place; size?: number })
   );
 }
 
-const OPEN_WORD = { open: "open", closing_soon: "closes soon", closed: "closed" } as const;
-
-// "■ Favorite · 9-11pm open" — the state said in a word (colour alone is a
-// code only the map's author knows by heart), the hours in traffic-light
-// colour AND a word, so open/closed survives a screen reader and a colour
-// the eye can't name. The pill shows the window it's in if open, else the next
-// one it opens into — the word is what tells those two apart.
 export function StateLine({ place, className = "" }: { place: Place; className?: string }) {
   const meta = stateMeta(place);
-  const hours = hoursPill(place);
-  const status = openStatus(place.openingPeriods);
   return (
     <div className={`flex items-center gap-1.5 text-[11.5px] font-semibold ${className}`}>
       <span className="h-[7px] w-[7px] shrink-0 rounded-[2px]" style={{ background: meta.color }} />
       <span style={{ color: meta.color }}>{meta.label}</span>
-      {hours && status && (
-        <span className="ml-1 inline-flex items-center gap-1 font-medium" style={{ color: hours.color }}>
-          <Clock size={10} strokeWidth={2.25} />
-          {hours.label} {OPEN_WORD[status.state]}
-        </span>
-      )}
     </div>
   );
 }
@@ -88,13 +73,13 @@ export function MetaLine({ place, where = true, className = "" }: { place: Place
         <span className="inline-flex items-center gap-1" style={{ color: rating.mine ? "var(--star)" : "var(--text-primary)" }}>
           <Star size={11} strokeWidth={0} fill="currentColor" />
           {rating.value.toFixed(1)}
-          <span style={{ color: "var(--text-tertiary)" }}>{rating.mine ? "you" : referenceSourceLabel(place)}</span>
+          <span style={{ color: "var(--text-tertiary)" }}>you</span>
         </span>
       ) : (
         <span style={{ color: "var(--text-tertiary)" }}>Unrated</span>
       )}
       {/* A price only when one is known — a dash in the data line is noise. */}
-      {(place.myBudgetPerPerson != null || place.googlePriceLevel != null) && (
+      {price.mine && (
         <span style={{ color: price.mine ? "var(--text-primary)" : "var(--text-secondary)" }}>{price.label}</span>
       )}
       {where && (place.area || place.approxLocation) && (

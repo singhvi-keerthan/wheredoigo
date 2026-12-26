@@ -19,6 +19,15 @@ export function isMapsUrl(u: URL): boolean {
   return u.protocol === "https:" && ALLOWED_HOSTS.has(u.hostname) && !u.port && !u.username && !u.password;
 }
 
+export function isSharedMapsLink(link: string): boolean {
+  try {
+    const url = new URL(link);
+    return isMapsUrl(url) && (url.hostname.startsWith("maps.") || /^\/maps(?:\/|$)/.test(url.pathname));
+  } catch {
+    return false;
+  }
+}
+
 // Throws when a hop leaves the allowed hosts, on too many hops, or on timeout.
 export async function expandMapsLink(start: URL): Promise<string> {
   const signal = AbortSignal.timeout(TIMEOUT_MS);

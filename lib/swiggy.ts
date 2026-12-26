@@ -1,21 +1,18 @@
-// Server-only Swiggy Dineout integration. Two features ride on this: the swipe
-// deck's "New" source (search) and NewCardDetail's book-a-table (slots + book).
+// Server-only Swiggy Dineout integration. It feeds the swipe deck's
+// "New" source and "Find on Swiggy".
 //
 // Real access is OAuth 2.1 + PKCE against mcp.swiggy.com/dineout via Builders
 // Club. When SWIGGY_MCP_TOKEN is set every function below calls the real MCP
-// tool; when it isn't, they return the same mock data they always did, so the
-// app stays fully usable in dev and nothing regresses while the token is stale.
+// tool; when it isn't, development gets sample data and production an error.
 //
 // Shapes here follow the published tool reference:
 //   search_restaurants_dineout(query, entityType?, latitude, longitude)
 //   render_restaurants_dineout(searches[{query,latitude,longitude,entityType?}], restaurantIds)
 //   get_restaurant_details(restaurantId, latitude, longitude)
-//   get_available_slots(restaurantId, date, latitude, longitude, guestCount?)
-//   book_table(restaurantId, slotId, itemId, reservationTime, guestCount, lat, lng)
 //
 // IMPORTANT distinction the docs are firm about: the latitude/longitude passed
 // to every tool is the *user's* location, not the restaurant's — it's echoed
-// through search → details → slots → book unchanged. And the restaurant's own
+// through search → details unchanged. And the restaurant's own
 // coordinates are NOT in any response: every field path of search, render and
 // details was enumerated against the live server and the only lat/lng present
 // is that same user echo, at the root. The map pin is bought from Google at
@@ -64,25 +61,6 @@ export interface SwiggyRestaurant {
   // Swiggy's own headline deal for the row ("Flat 15% off on pre-booking"),
   // from `offerHeadline`. The single line of the offer list worth a glance.
   deal?: string | null;
-}
-
-// A bookable slot. book_table needs slotId + itemId + reservationTime together,
-// so the card can't just carry a display label like the mock used to.
-export interface SwiggySlot {
-  slotId: number;
-  itemId: string;
-  reservationTime: number; // unix seconds, straight from the slot
-  displayTime: string; // "7:30 PM"
-  groupName: string | null; // slotGroupName — breakfast / lunch / dinner
-}
-
-export interface SwiggyBooking {
-  orderId: string | null;
-  status: string; // "CONFIRMED" | "PENDING_PAYMENT" | …
-  confirmed: boolean;
-  restaurantName: string | null;
-  guestCount: number | null;
-  upiIntentUrl: string | null; // only on paid UPI deals — see bookTable
 }
 
 export interface UserCoords {
@@ -441,6 +419,7 @@ export async function getDineoutRestaurantDetails(
   opts: { lat?: number; lng?: number } = {}
 ): Promise<SwiggyRestaurant> {
   if (!(await swiggyLive())) {
+    noSamplesInProduction();
     const idx = MOCK_RESTAURANTS.findIndex((r) => r.id === base.id);
     return enrichMock(base, Math.max(0, idx));
   }
@@ -494,20 +473,25 @@ function listOf(data: unknown): Rec[] {
   return [];
 }
 
-// YYYY-MM-DD in IST. Vercel runs UTC, so a plain toISOString() would hand
-// Swiggy yesterday's date for every booking made after 5:30am IST.
-export function todayInIndia(): string {
-  return new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Asia/Kolkata",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).format(new Date());
-}
-
 /* ------------------------------------------------------------------ *
  * Mock data — used whenever SWIGGY_MCP_TOKEN is absent
  * ------------------------------------------------------------------ */
+
+// A sample restaurant shown to a real person would look like a real one.
+function noSamplesInProduction() {
+  if (process.env.NODE_ENV === "production") throw new Error("swiggy_not_configured");
+}
+
+// The search already named every row, so its photos and extras are worth waiting
+// for, but not forever.
+const RENDER_WAIT_MS = 15_000;
+function within<T>(ms: number, work: Promise<T>, otherwise: T): Promise<T> {
+  let timer: ReturnType<typeof setTimeout>;
+  const late = new Promise<T>((resolve) => {
+    timer = setTimeout(() => resolve(otherwise), ms);
+  });
+  return Promise.race([work, late]).finally(() => clearTimeout(timer));
+}
 
 // Stand-in photos: real Dineout image ids, passed through the same imageUrl()
 // resolver the live path uses. Generic stock photos made the mock deck look
@@ -575,19 +559,6 @@ function mockSearch(query: { terms?: string[]; area?: string; facets?: string[] 
     }
   }
   return { results, used, attempted: [...terms, ...facets] };
-}
-
-// Mock slots mirror the real shape (ids + reservationTime), not just a label,
-// so the booking path exercises the same code with or without a token.
-function mockSlots(restaurantId: string): SwiggySlot[] {
-  const base = Math.floor(Date.parse(`${todayInIndia()}T19:00:00+05:30`) / 1000);
-  return ["7:00 PM", "7:30 PM", "8:00 PM", "8:30 PM", "9:00 PM"].map((displayTime, i) => ({
-    slotId: 9000 + i,
-    itemId: `${restaurantId}-mock${i}`,
-    reservationTime: base + i * 1800,
-    displayTime,
-    groupName: "Dinner",
-  }));
 }
 
 /* ------------------------------------------------------------------ *
@@ -694,7 +665,7 @@ function fromSearchRow(row: SearchRow): SwiggyRestaurant {
     lng: null,
     // Same unrated-is-not-zero rule toRestaurant applies — the prose prints a
     // ratingless restaurant as "0★", and a 0 here would render as "0.0" on the
-    // card and persist as googleRating: 0 onto your map when you save it.
+    // card and appear as a rating of 0 on your map when you save it.
     rating: row.rating || null,
     priceForTwo: null,
     photo: null,
@@ -833,7 +804,7 @@ export interface DineoutSearchQuery {
   areaLat?: number;
   areaLng?: number;
   // The user's own position — the fallback centre, and the pair that has to
-  // travel unchanged to slots and booking.
+  // travel unchanged to details.
   lat?: number;
   lng?: number;
 }
@@ -859,6 +830,7 @@ export async function searchDineoutRestaurants(
   attempted: string[];
 }> {
   if (!(await swiggyLive())) {
+    noSamplesInProduction();
     const mock = mockSearch(query);
     return { results: mock.results, dropped: 0, searched: mock.used, attempted: mock.attempted };
   }
@@ -1000,7 +972,7 @@ export async function searchDineoutRestaurants(
   const rows = pages.flatMap((page) => page.rows);
   let raw = pages.flatMap((page) => page.raw);
   if (rows.length > 0) {
-    raw = [...raw, ...(await renderRestaurants(rows.map((r) => r.id), pages.map((page) => page.search)))];
+    raw = [...raw, ...(await within(RENDER_WAIT_MS, renderRestaurants(rows.map((r) => r.id), pages.map((page) => page.search)), []))];
   }
 
   let results = uniqRestaurants(
@@ -1108,104 +1080,3 @@ export function buildSearchArgs(
 // what the concept search actually came back with — so it is decided from the
 // result, not guessed up front.
 const AREA_TOPUP_BELOW = 5;
-
-export async function getAvailableSlots(
-  restaurantId: string,
-  opts: { lat?: number; lng?: number; date?: string; guestCount?: number } = {}
-): Promise<SwiggySlot[]> {
-  if (!(await swiggyLive())) return mockSlots(restaurantId);
-
-  // Slots come back at the root of the response, not under `data` — the
-  // reference calls this out explicitly ("access response.slots directly").
-  //
-  // And when there are no tables for the date, Swiggy answers in prose ("No
-  // bookable slots for 2026-08-26. Do not retry this tool for the same date.")
-  // with an empty structuredContent and NO isError. That is an empty list, not
-  // a failure — so this reads the reply rather than the structured-or-throw
-  // wrapper, which would turn a normal sold-out evening into a 502.
-  const { data: res } = await callSwiggyReply<Rec>("get_available_slots", {
-    restaurantId,
-    date: opts.date ?? todayInIndia(),
-    latitude: opts.lat ?? 12.972,
-    longitude: opts.lng ?? 77.61,
-    ...(opts.guestCount ? { guestCount: opts.guestCount } : {}),
-  });
-
-  if (isRec(res) && res.success === false) {
-    throw new Error(asStr(res.error) || "swiggy_slots_error");
-  }
-
-  const rawSlots = Array.isArray(res?.slots) ? res.slots.filter(isRec) : [];
-
-  return rawSlots
-    .map((s): SwiggySlot | null => {
-      // book_table wants the slotId off the *deal*, not the slot — a slot is a
-      // time, a deal is the bookable ticket at that time. Fall back to the
-      // slot's own ids when a slot carries no deals.
-      const deals = Array.isArray(s.deals) ? s.deals.filter(isRec) : [];
-      const deal = deals[0];
-
-      const slotId = asNum(deal ? pick(deal, "slotId", "slot_id") : undefined) ?? asNum(pick(s, "slotId", "slot_id"));
-      const itemId = asStr(deal ? pick(deal, "itemId", "item_id") : undefined) ?? asStr(pick(s, "itemId", "item_id"));
-      const reservationTime = asNum(pick(s, "reservationTime", "reservation_time"));
-      const displayTime = asStr(pick(s, "displayTime", "display_time", "dateStr"));
-
-      if (slotId == null || !itemId || reservationTime == null || !displayTime) return null;
-      return {
-        slotId,
-        itemId,
-        reservationTime,
-        displayTime,
-        groupName: asStr(pick(s, "slotGroupName", "groupName")),
-      };
-    })
-    .filter((s): s is SwiggySlot => s !== null);
-}
-
-// Free reservations only — the app has no payment surface, so paymentMethod and
-// cartKey are deliberately never sent. If Swiggy answers PENDING_PAYMENT the
-// slot turned out to be a paid UPI prebook deal; that comes back as
-// confirmed:false with the intent URL, and the UI hands the user off rather
-// than claiming a table it doesn't have.
-export async function bookTable(
-  restaurantId: string,
-  slot: { slotId: number; itemId: string; reservationTime: number },
-  guestCount: number,
-  user: UserCoords
-): Promise<SwiggyBooking> {
-  const guests = Math.min(20, Math.max(1, Math.round(guestCount) || 2));
-
-  if (!(await swiggyLive())) {
-    return {
-      orderId: `mock-${restaurantId}-${slot.slotId}-${guests}`,
-      status: "CONFIRMED",
-      confirmed: true,
-      restaurantName: null,
-      guestCount: guests,
-      upiIntentUrl: null,
-    };
-  }
-
-  const data = payload(
-    await callSwiggyTool("book_table", {
-      restaurantId,
-      slotId: slot.slotId,
-      itemId: slot.itemId,
-      reservationTime: slot.reservationTime,
-      guestCount: guests,
-      latitude: user.lat,
-      longitude: user.lng,
-    })
-  );
-
-  const d = isRec(data) ? data : {};
-  const status = asStr(pick(d, "status")) ?? "UNKNOWN";
-  return {
-    orderId: asStr(pick(d, "orderId", "order_id")),
-    status,
-    confirmed: status === "CONFIRMED",
-    restaurantName: asStr(pick(d, "restaurantName")),
-    guestCount: asNum(pick(d, "guestCount")) ?? guests,
-    upiIntentUrl: asStr(pick(d, "upiIntentUrl", "upi_intent_url")),
-  };
-}

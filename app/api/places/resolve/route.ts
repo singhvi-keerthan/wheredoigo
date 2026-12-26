@@ -1,3 +1,4 @@
+import { decodeMapValue, mapLinkPlaceId, parseMapPosition } from "@/lib/capture";
 import { crossOrigin, forbidden } from "@/lib/api-guard";
 import { expandMapsLink, isMapsUrl } from "@/lib/mapsLink";
 import { clientIp, rateLimit, tooMany } from "@/lib/ratelimit";
@@ -6,8 +7,8 @@ import { clientIp, rateLimit, tooMany } from "@/lib/ratelimit";
 // every phone actually shares — by following its redirects server-side, then
 // pull whatever the final URL carries: the place name from /maps/place/<name>/
 // and coordinates (!3d…!4d… is the place's own point; @lat,lng is just the
-// viewport, kept as a fallback). No Places API call here; the client text-
-// searches the extracted name to land on a real place id.
+// viewport, kept as a fallback), and the place id when the URL names one.
+// The client can then use the usual place lookup.
 const PER_IP_HOUR = 60;
 
 export async function POST(request: Request) {
@@ -31,25 +32,31 @@ export async function POST(request: Request) {
   }
 
   const limited = await rateLimit(`resolve:${clientIp(request)}`, PER_IP_HOUR, 3600);
-  if (!limited.ok) return tooMany();
+  if (!limited.ok) return tooMany(limited);
 
   try {
-    const decoded = decodeURIComponent(await expandMapsLink(parsed));
+    const directId = mapLinkPlaceId(parsed);
+    const expanded = await expandMapsLink(parsed).catch((err) => {
+      if (directId) return parsed.href;
+      throw err;
+    });
+    const link = new URL(expanded);
+    const placeId = mapLinkPlaceId(link) ?? directId;
 
-    const nameMatch = decoded.match(/\/maps\/place\/([^/@]+)/);
-    const name = nameMatch ? nameMatch[1].replace(/\+/g, " ").trim() : null;
+    const nameMatch = link.pathname.match(/\/maps\/place\/(?!@)([^/]+)/);
+    const name = nameMatch ? decodeMapValue(nameMatch[1].replace(/\+/g, " ")).trim() : null;
 
-    const point = decoded.match(/!3d(-?\d{1,2}\.\d+)!4d(-?\d{1,3}\.\d+)/);
-    const viewport = decoded.match(/@(-?\d{1,2}\.\d+),(-?\d{1,3}\.\d+)/);
-    const coords = point ?? viewport;
+    const coords = parseMapPosition(link);
 
-    if (!name && !coords) {
+    if (!name && !coords && !placeId) {
       return Response.json({ name: null, lat: null, lng: null, error: "unresolved" });
     }
     return Response.json({
       name,
-      lat: coords ? +coords[1] : null,
-      lng: coords ? +coords[2] : null,
+      ...(placeId ? { placeId } : {}),
+      lat: coords?.lat ?? null,
+      approximate: coords?.approximate ?? false,
+      lng: coords?.lng ?? null,
     });
   } catch {
     return Response.json({ name: null, lat: null, lng: null, error: "fetch_failed" });

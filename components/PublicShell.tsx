@@ -5,6 +5,9 @@ import Image from "next/image";
 import { Search, MapPin, X } from "lucide-react";
 import { displayState, type DisplayState, type Place } from "@/lib/types";
 import { cityLabel } from "@/lib/city";
+import { openPlaceIds } from "@/lib/openNow";
+import { useOpenNow } from "./useOpenNow";
+import { useBack } from "./useBack";
 import { narrowToAsk, type DecideQuery } from "@/lib/decide";
 import { useSyncStatus } from "@/lib/sync/client";
 import MapView from "./MapView";
@@ -62,14 +65,32 @@ const GLASS: CSSProperties = {
   boxShadow: "inset 0 1px 0 rgba(255,255,255,0.08), 0 10px 28px -12px rgba(0,0,0,0.5)",
 };
 
-export default function PublicShell({ places, updatedAgo }: { places: Place[]; updatedAgo: string | null }) {
+// The filters and search over the map: clearer glass, so the map carries on
+// underneath. Less blur than GLASS, which smooths a pale map into a flat slab,
+// and the map dimmed a little so white labels stay readable over it.
+const DOCK_GLASS: CSSProperties = {
+  ...GLASS,
+  background: "var(--glass-dock)",
+  backdropFilter: "blur(3px) saturate(1.4) brightness(0.72)",
+  WebkitBackdropFilter: "blur(3px) saturate(1.4) brightness(0.72)",
+};
+
+export default function PublicShell({ places, updatedAgo, initialPlaceId = null }: {
+  places: Place[]; updatedAgo: string | null; initialPlaceId?: string | null;
+}) {
   const where = useMemo(() => cityLabel(places), [places]);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState(initialPlaceId);
   const [filter, setFilter] = useState<FilterKey>("all");
   const [searchOpen, setSearchOpen] = useState(false);
   const [askOpen, setAskOpen] = useState(false);
   const [askQuery, setAskQuery] = useState<DecideQuery | null>(null);
   const [askSaid, setAskSaid] = useState("");
+  const hours = useOpenNow();
+  const { checked: checkedHours, now: checkedAt } = hours;
+  const checkHours = (q: DecideQuery, group: FilterKey) => {
+    const byRail = group === "all" ? places : places.filter((p) => displayState(p) === group);
+    hours.check(q.openNow ? narrowToAsk(byRail, { ...q, openNow: false }, 1).places : null);
+  };
   const [signUpOpen, setSignUpOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
@@ -107,10 +128,19 @@ export default function PublicShell({ places, updatedAgo }: { places: Place[]; u
   const asked = useMemo(() => {
     const byRail = filter === "all" ? places : places.filter((p) => displayState(p) === filter);
     if (!askQuery) return { places: byRail, confident: true };
-    return narrowToAsk(byRail, askQuery, 1);
-  }, [places, filter, askQuery]);
-  const visible = asked.places;
-  const selected = useMemo(() => visible.find((p) => p.id === selectedId) ?? null, [visible, selectedId]);
+    const matches = narrowToAsk(byRail, { ...askQuery, openNow: false }, 1);
+    if (!askQuery.openNow) return matches;
+    const open = openPlaceIds(checkedHours ?? [], matches.places, checkedAt);
+    return { ...matches, places: matches.places.filter((place) => open.has(place.id)) };
+  }, [places, filter, askQuery, checkedHours, checkedAt]);
+  // As on your own map: a picked place shows even when the filter hides it.
+  const visible = useMemo(() => {
+    const picked = places.find((p) => p.id === selectedId);
+    return askQuery?.openNow || !picked || asked.places.includes(picked) ? asked.places : [...asked.places, picked];
+  }, [askQuery?.openNow, asked, places, selectedId]);
+  const selected = useMemo(() => places.find((p) => p.id === selectedId) ?? null, [places, selectedId]);
+
+  useBack(!!selected && !searchOpen && !askOpen && !signUpOpen, () => setSelectedId(null));
 
   return (
     <main className="relative w-full overflow-hidden" style={{ height: "100dvh", background: "var(--bg-base)" }}>
@@ -138,9 +168,9 @@ export default function PublicShell({ places, updatedAgo }: { places: Place[]; u
           </h1>
           <p className="mt-1.5 text-[11px]" style={{ color: "#5b6470" }}>
             <span style={{ fontFamily: "var(--font-mono)", color: "#16181d", fontWeight: 500 }}>
-              {askQuery ? visible.length : places.length}
+              {askQuery ? asked.places.length : places.length}
             </span>{" "}
-            {(askQuery ? visible.length : places.length) === 1 ? "place" : "places"}
+            {(askQuery ? asked.places.length : places.length) === 1 ? "place" : "places"}
             {askQuery ? (
               /* An ask is hiding pins, so the line that says what you are
                  looking at has to admit it — and be the way back. Same shape
@@ -149,6 +179,7 @@ export default function PublicShell({ places, updatedAgo }: { places: Place[]; u
                 onClick={() => {
                   setAskQuery(null);
                   setAskSaid("");
+                  hours.check(null);
                 }}
                 className="press ml-1 inline-flex max-w-[52vw] items-center gap-1 align-middle"
                 style={{ color: "#16181d" }}
@@ -164,6 +195,7 @@ export default function PublicShell({ places, updatedAgo }: { places: Place[]; u
                 {updatedAgo && ` · updated ${updatedAgo}`}
               </>
             )}
+            {askQuery?.openNow && <span role="status" className="ml-1"> · {hours.label}</span>}
           </p>
         </div>
 
@@ -237,14 +269,17 @@ export default function PublicShell({ places, updatedAgo }: { places: Place[]; u
             </button>
             <div
               className="min-w-0 flex-1"
-              style={{ ...GLASS, display: "flex", alignItems: "center", justifyContent: "space-between", padding: "1px 3px", borderRadius: 18 }}
+              style={{ ...DOCK_GLASS, display: "flex", alignItems: "center", justifyContent: "space-between", padding: "1px 3px", borderRadius: 18 }}
             >
               {FILTERS.map((f) => {
                 const on = filter === f.key;
                 return (
                   <button
                     key={f.key}
-                    onClick={() => setFilter(f.key)}
+                    onClick={() => {
+                      setFilter(f.key);
+                      if (askQuery?.openNow) checkHours(askQuery, f.key);
+                    }}
                     aria-label={f.label}
                     className="press min-w-0 flex-1"
                     style={{
@@ -262,7 +297,7 @@ export default function PublicShell({ places, updatedAgo }: { places: Place[]; u
                       fontSize: 12.5,
                       letterSpacing: "-0.01em",
                       fontWeight: on ? 600 : 500,
-                      color: on ? "oklch(0.98 0 0)" : "oklch(0.74 0.01 260)",
+                      color: "#fff",
                       whiteSpace: "nowrap",
                     }}
                   >
@@ -275,11 +310,11 @@ export default function PublicShell({ places, updatedAgo }: { places: Place[]; u
           </div>
 
           {/* search takes the whole row — there is no + on this screen */}
-          <div className="flex items-center px-[18px] pb-[max(1.9rem,env(safe-area-inset-bottom))]">
+          <div className="flex items-center px-[18px] pb-[max(18px,env(safe-area-inset-bottom))]">
             <button
               onClick={() => setSearchOpen(true)}
               className="press flex flex-1 items-center gap-2.5 text-left"
-              style={{ ...GLASS, height: 50, padding: "0 7px", borderRadius: 18, cursor: "text" }}
+              style={{ ...DOCK_GLASS, height: 50, padding: "0 7px", borderRadius: 18, cursor: "text" }}
             >
               <span
                 className="flex shrink-0 items-center justify-center"
@@ -287,12 +322,12 @@ export default function PublicShell({ places, updatedAgo }: { places: Place[]; u
               >
                 <Search size={17} strokeWidth={2.25} />
               </span>
-              <span className="flex-1" style={{ fontSize: 15, color: "oklch(0.6 0.01 260)", letterSpacing: "-0.01em" }}>
+              <span className="flex-1" style={{ fontSize: 15, color: "#fff", letterSpacing: "-0.01em" }}>
                 Search these places
               </span>
               <kbd
                 className="inline-flex items-center pointer-coarse:hidden"
-                style={{ height: 24, padding: "0 8px", borderRadius: 7, background: "rgba(255,255,255,0.08)", color: "oklch(0.62 0.01 260)", fontSize: 12, fontWeight: 600, marginRight: 6 }}
+                style={{ height: 24, padding: "0 8px", borderRadius: 7, background: "rgba(255,255,255,0.08)", color: "oklch(0.93 0.005 260)", fontSize: 12, fontWeight: 600, marginRight: 6 }}
               >
                 ⌘K
               </kbd>
@@ -316,8 +351,10 @@ export default function PublicShell({ places, updatedAgo }: { places: Place[]; u
 
       <AskSheet
         open={askOpen}
+        ratingLabel="Keerthan’s rating"
         onClose={() => setAskOpen(false)}
         onApply={(q, said) => {
+          checkHours(q, filter);
           setAskQuery(q);
           setAskSaid(said);
           setSelectedId(null);

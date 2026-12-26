@@ -56,11 +56,14 @@ export interface Visit {
 
 export interface Photo {
   id: string;
-  dataUrl: string; // resized data URL (own uploads) or remote URL (google)
-  blobUrl?: string; // private Vercel Blob URL once uploaded — the sync handle for the bytes
+  dataUrl: string; // resized data URL or a URL for display
+  blobUrl?: string; // private Blob URL
+  blobPending?: boolean; // local until a pull confirms the link
   source: "mine" | "google";
   scope: "place" | "visit"; // place = general; visit = tied to one visit
   visitId: string | null; // set when scope === "visit"
+  publicOnMap?: boolean; // own visit photos only, off by default
+  publicOnMapAt?: string; // when that was last changed; the newest choice wins
   createdAt: string;
 }
 
@@ -98,15 +101,11 @@ export interface Place {
 
   myRating: number | null; // 0–5, set once visited — the ONE shown rating
   ratings?: Partial<Record<RatingDimension, number>>; // 1–5 per dimension; private, assistant-only
-  googleRating: number | null; // cached reference
-  // How many Google ratings sit behind googleRating. Captured on save and on
-  // the ordinary enrichment refresh, absent on older records and on Swiggy and
-  // manual saves; NOT read by any ranking yet — a confidence rule that treated
-  // "absent" as "zero" would rank an un-refreshed library on different terms
-  // from a refreshed one, so that waits on a backfill decision.
-  googleReviewCount?: number | null;
+  swiggyRating?: number | null;
+  googleRating?: number | null; // legacy, ignored
+  googleReviewCount?: number | null; // legacy, ignored
   myBudgetPerPerson: number | null; // your logged spend / person
-  googlePriceLevel: number | null; // 0–4 ($ signs)
+  googlePriceLevel?: number | null; // legacy, ignored
 
   notes: string;
   // The Instagram reel (or any link) the place came from — most saves start on a
@@ -121,13 +120,12 @@ export interface Place {
   visits: Visit[];
 
   googleTypes?: string[]; // raw Google place types, for enrichment/heuristics
-  openingPeriods?: OpeningPeriod[]; // from Places details; powers open-now
-  hoursText?: string[]; // human weekday descriptions (display only)
-  summary?: string; // Google's editorial "lowdown" — cached reference, the
-  // initial research the assistant reads on a not-yet-visited place
+  openingPeriods?: OpeningPeriod[]; // legacy, ignored
+  hoursText?: string[]; // legacy, ignored
+  summary?: string; // legacy, ignored
 
   source: CaptureSource;
-  enrichedAt: string | null; // for the ~30-day refresh rule
+  enrichedAt?: string | null; // legacy, ignored
   createdAt: string;
   // Sync bookkeeping (v2 cloud store). `updatedAt` drives per-record
   // last-write-wins across devices; absent on records written before sync

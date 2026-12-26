@@ -2,13 +2,15 @@
 
 import { useRef, useState } from "react";
 import { Navigation, X, ChevronRight, Camera, Check, Ban } from "lucide-react";
-import { displayState, type Place } from "@/lib/types";
-import { addPhoto, removePhoto, addVisit, toggleNeverAgain } from "@/lib/store";
+import { type Place } from "@/lib/types";
+import { addPhoto, removePhoto, toggleNeverAgain } from "@/lib/store";
 import { resizeImage } from "@/lib/image";
 import { directionsUrl, photosSorted } from "@/lib/format";
+import { googlePhoto, GooglePhotoCredit, useGooglePlace } from "./GooglePlaceInfo";
 import PhotoViewer from "./PhotoViewer";
+import SharePlaceButton from "./SharePlaceButton";
 import { useSheetDrag } from "./useSheetDrag";
-import { StateDisc, StateLine, MetaLine, IgDot, WHITE_ACTION, INK_PILL, TAG_CHIP } from "./placeChrome";
+import { StateDisc, StateLine, MetaLine, IgDot, WHITE_ACTION, INK_PILL, TAG_CHIP, litPill } from "./placeChrome";
 
 // Docked card shown when a pin is selected: the pin's sticker, grown up. The
 // state disc and the name are the two things the map just showed, so the card
@@ -20,14 +22,22 @@ import { StateDisc, StateLine, MetaLine, IgDot, WHITE_ACTION, INK_PILL, TAG_CHIP
 export default function PlaceCard({
   place,
   onOpen,
+  onLogVisit,
   onClose,
 }: {
   place: Place;
   onOpen: () => void;
+  onLogVisit: () => void;
   onClose: () => void;
 }) {
-  const watchlist = displayState(place) === "watchlist";
+  const watchlist = place.status === "watchlist";
+  // With a photo of your own the card has its picture already. Google's details
+  // are on the full page.
+  const own = place.photos.some((ph) => ph.source === "mine");
+  const { google, ready } = useGooglePlace(own ? null : place.googlePlaceId);
   const photos = photosSorted(place);
+  const referencePhoto = googlePhoto(google);
+  if (referencePhoto) photos.push(referencePhoto);
   const uploadRef = useRef<HTMLInputElement>(null);
   const [viewerIndex, setViewerIndex] = useState<number | null>(null);
   const { sheetRef, handleProps } = useSheetDrag(onClose);
@@ -44,6 +54,8 @@ export default function PlaceCard({
       }
     }
   };
+
+  if (!ready) return null;
 
   return (
     <div
@@ -104,17 +116,31 @@ export default function PlaceCard({
       {photos.length > 0 && (
         <div className="scroll-quiet -mx-5 mt-3.5 flex gap-2 overflow-x-auto px-5">
           {photos.map((ph, i) => (
-            <button
-              key={ph.id}
-              onClick={() => setViewerIndex(i)}
-              aria-label="View photo"
-              className="press h-[84px] w-[84px] shrink-0 overflow-hidden"
-              style={{ borderRadius: "var(--radius-sm)", background: "var(--bg-elevated)" }}
-            >
-              <img src={ph.dataUrl} alt="" draggable={false} className="h-full w-full object-cover" />
-            </button>
+            <div key={ph.id} className="shrink-0">
+              <button
+                onClick={() => setViewerIndex(i)}
+                aria-label="View photo"
+                className="press h-[84px] w-[84px] shrink-0 overflow-hidden"
+                style={{ borderRadius: "var(--radius-sm)", background: "var(--bg-elevated)" }}
+              >
+                <img src={ph.dataUrl} alt="" draggable={false} className="h-full w-full object-cover" />
+              </button>
+              {ph.source === "google" && (
+                <p className="mt-1 leading-tight" style={{ color: "var(--text-tertiary)" }}>
+                  <GooglePhotoCredit authors={google?.details?.photoAuthors} />
+                </p>
+              )}
+            </div>
           ))}
         </div>
+      )}
+
+      {(google?.details?.googleRating != null || google?.limited) && (
+        <p className="mt-1.5 text-[12px]" style={{ color: "var(--text-secondary)" }}>
+          Google Maps
+          {google.details?.googleRating != null && ` · ★ ${google.details.googleRating.toFixed(1)}`}
+          {google.limited && " · Limit reached"}
+        </p>
       )}
 
       {/* one row: the thing to press, then the quick calls */}
@@ -129,20 +155,11 @@ export default function PlaceCard({
           <Navigation size={15} strokeWidth={2.5} fill="currentColor" />
           Directions
         </a>
+        <SharePlaceButton key={place.id} place={place} />
         {watchlist ? (
           <>
             <button
-              // Visited is always an appended visit (the timeline invariant),
-              // not a bare status flip — this logs a minimal one dated today;
-              // rating and notes can be added from the place screen.
-              onClick={() =>
-                addVisit(place.id, {
-                  visitedOn: new Date().toISOString().slice(0, 10),
-                  whoWith: "",
-                  notes: "",
-                  rating: null,
-                })
-              }
+              onClick={onLogVisit}
               className="press flex h-12 shrink-0 items-center gap-1.5 px-4 text-[13.5px] font-semibold"
               style={INK_PILL}
             >
@@ -150,9 +167,10 @@ export default function PlaceCard({
             </button>
             <button
               onClick={() => toggleNeverAgain(place.id)}
-              aria-label="Skip it"
+              aria-label={place.neverAgain ? "Remove from Skip" : "Skip it"}
+              aria-pressed={place.neverAgain}
               className="press grid h-12 w-12 shrink-0 place-items-center"
-              style={INK_PILL}
+              style={place.neverAgain ? litPill("var(--s-never)") : INK_PILL}
             >
               <Ban size={16} strokeWidth={2.25} />
             </button>
@@ -185,6 +203,8 @@ export default function PlaceCard({
       {viewerIndex !== null && (
         <PhotoViewer
           name={place.name}
+          placeId={place.id}
+          googleAuthors={google?.details?.photoAuthors}
           photos={photos}
           startIndex={viewerIndex}
           onClose={() => setViewerIndex(null)}

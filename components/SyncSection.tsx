@@ -2,11 +2,13 @@
 
 import { useState } from "react";
 import Link from "next/link";
-import { RefreshCw, ChevronRight, Copy, Check, Eye, EyeOff, AlertTriangle } from "lucide-react";
+import { RefreshCw, ChevronRight, Copy, Check, Eye, EyeOff, AlertTriangle, Trash2 } from "lucide-react";
 import {
   useSyncStatus,
-  connectAs,
+  connectAs, CopyDeclined,
+  deleteAccount, DeleteUnavailable,
   disconnect,
+  useIsSiteOwner,
   sync,
   resolveOwner,
   savedPhrase,
@@ -101,9 +103,93 @@ function PhraseBlock({ phrase }: { phrase: string }) {
   );
 }
 
+// Deleting the account, at the foot of the connected card. It opens into its own
+// question because there are two things to know first: what goes, and what
+// happens to this phone.
+function DeleteAccount({ onToast }: { onToast: (m: string) => void }) {
+  const siteOwner = useIsSiteOwner();
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [missing, setMissing] = useState(0);
+
+  const run = async () => {
+    setBusy(true);
+    try {
+      const done = await deleteAccount(missing > 0);
+      if (done.deleted) onToast("Account deleted. Your places are still on this device");
+      else setMissing(done.missing);
+    } catch (e) {
+      onToast(e instanceof DeleteUnavailable ? "Deleting isn’t available right now. Nothing was removed" : "Couldn’t delete the account. Try again");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (!open) {
+    return (
+      <div className="border-t px-3.5 py-2.5" style={{ borderColor: "var(--ink-line)" }}>
+        <button onClick={() => setOpen(true)} className="press flex w-full items-center gap-2 text-left">
+          <Trash2 size={15} style={{ color: "var(--text-tertiary)" }} />
+          <span className="flex-1 text-[13px] font-medium" style={{ color: "var(--text-secondary)" }}>
+            Delete account
+          </span>
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <div className="border-t px-3.5 py-3" style={{ borderColor: "var(--ink-line)" }} role="group" aria-label="Delete account">
+      <p className="text-[13px] font-semibold" style={{ color: "var(--text-primary)" }}>
+        Delete this account?
+      </p>
+      <div className="mt-1 flex flex-col gap-2 text-[12.5px] leading-snug" style={{ color: "var(--text-secondary)" }}>
+        {missing > 0 ? (
+          <p>
+            {missing} {missing === 1 ? "photo is" : "photos are"} only on the server and couldn’t be copied to this device.
+            Deleting now loses {missing === 1 ? "it" : "them"} for good.
+          </p>
+        ) : (
+          <>
+            <p>
+              Your places, visits, notes, tags and photos are removed from the server, and your login and recovery phrase stop
+              working. This can’t be undone.
+            </p>
+            <p>
+              This device keeps its copy, and so does any other device you’re signed in on. They stop syncing.
+            </p>
+            {siteOwner && <p>This account is the public map, so that goes empty too.</p>}
+          </>
+        )}
+      </div>
+      <div className="mt-2.5 flex gap-2">
+        <button
+          onClick={() => void run()}
+          disabled={busy}
+          className="press flex-1 rounded-[10px] px-3 py-2 text-[14px] font-semibold disabled:opacity-60"
+          style={{ background: "oklch(0.55 0.2 25)", color: "white" }}
+        >
+          {busy ? "Deleting…" : missing > 0 ? "Delete anyway" : "Delete account"}
+        </button>
+        <button
+          onClick={() => {
+            setOpen(false);
+            setMissing(0);
+          }}
+          disabled={busy}
+          className="press flex-1 rounded-[10px] px-3 py-2 text-[14px] font-semibold"
+          style={{ background: "var(--bg-raised)", border: "1px solid var(--ink-line)", color: "var(--text-secondary)" }}
+        >
+          Keep it
+        </button>
+      </div>
+    </div>
+  );
+}
+
 type Mode = "closed" | "choose" | "created" | "entering";
 
-export default function SyncSection({ onToast }: { onToast: (m: string) => void }) {
+export default function SyncSection({ onToast, onSignIn }: { onToast: (m: string) => void; onSignIn: () => void }) {
   const status = useSyncStatus();
   const [mode, setMode] = useState<Mode>("closed");
   const [newPhrase, setNewPhrase] = useState("");
@@ -150,11 +236,12 @@ export default function SyncSection({ onToast }: { onToast: (m: string) => void 
   const commit = async (ownerKey: string, phrase: string, joined: boolean, legacy = false) => {
     setBusy(true);
     try {
-      await connectAs(ownerKey || (await hashPhrase(phrase)), { phrase, legacy });
+      const key = ownerKey || (await hashPhrase(phrase));
+      await connectAs(key, { phrase, legacy, create: !joined });
       reset();
       onToast(joined ? "Connected — merging that library in" : "This device is now syncing");
-    } catch {
-      onToast("Couldn’t connect — try again");
+    } catch (err) {
+      onToast(err instanceof CopyDeclined ? "Nothing was copied" : "Couldn’t connect. Try again.");
     } finally {
       setBusy(false);
     }
@@ -187,9 +274,12 @@ export default function SyncSection({ onToast }: { onToast: (m: string) => void 
             </span>
           </button>
           <button
-            onClick={() => {
+            onClick={async () => {
               if (!window.confirm("Stop syncing on this device? Your places stay here; other devices keep theirs.")) return;
-              disconnect();
+              if (!await disconnect()) {
+                onToast("Couldn’t save sign-out.");
+                return;
+              }
               setRevealed(false);
               onToast("Stopped syncing on this device");
             }}
@@ -244,6 +334,7 @@ export default function SyncSection({ onToast }: { onToast: (m: string) => void 
             {revealed && <PhraseBlock phrase={phrase} />}
           </div>
         )}
+        <DeleteAccount onToast={onToast} />
       </div>
     );
   }
@@ -262,7 +353,9 @@ export default function SyncSection({ onToast }: { onToast: (m: string) => void 
             Sync across devices
           </span>
           <span className="block text-[12.5px]" style={{ color: "var(--text-tertiary)" }}>
-            One phrase shares this library everywhere
+            {status.accountDeleted
+              ? "Your account was deleted on another device. This device still has its places."
+              : "Sign in to see your places on every phone"}
           </span>
         </span>
         <ChevronRight size={17} style={{ color: "var(--text-tertiary)" }} />
@@ -286,10 +379,13 @@ export default function SyncSection({ onToast }: { onToast: (m: string) => void 
       {mode === "choose" && (
         <>
           <p className="text-[12.5px] leading-snug" style={{ color: "var(--text-tertiary)" }}>
-            A phrase is the key to a library. Same phrase on two phones, same places on both.
+            Sign in with your phone number, or use a phrase: same phrase on two phones, same places on both.
           </p>
-          <div className="mt-2.5 flex gap-2">
-            <button onClick={startCreate} className="press flex-1 rounded-[10px] px-3 py-2 text-[14px] font-semibold" style={primaryBtn}>
+          <button onClick={onSignIn} className="press mt-2.5 w-full rounded-[10px] px-3 py-2 text-[14px] font-semibold" style={primaryBtn}>
+            Phone number and password
+          </button>
+          <div className="mt-2 flex gap-2">
+            <button onClick={startCreate} className="press flex-1 rounded-[10px] px-3 py-2 text-[14px] font-semibold" style={quietBtn}>
               Create a library
             </button>
             <button

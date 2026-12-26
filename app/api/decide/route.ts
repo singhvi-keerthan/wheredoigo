@@ -1,7 +1,8 @@
 import Anthropic from "@anthropic-ai/sdk";
-import { buildDecideInstruction, DECIDE_SCHEMA, sanitizeQuery } from "@/lib/decide-prompt";
+import { ASK_MODEL, buildDecideInstruction, DECIDE_SCHEMA, sanitizeQuery } from "@/lib/decide-prompt";
 import { after } from "next/server";
 import { crossOrigin, forbidden } from "@/lib/api-guard";
+import { noteFailure } from "@/lib/health";
 import { MAX_PROMPT, paidGate } from "@/lib/paidGate";
 import { logAsk } from "@/lib/askLog";
 
@@ -70,15 +71,12 @@ export async function POST(request: Request) {
       // schema is shallow extraction, which is what this tier is for — and it
       // runs on every single ask, so the per-call cost is the whole cost.
       //
-      // Two things follow from it being a pre-4.6 model, and both are easy to
-      // get wrong: `output_config.effort` is REJECTED here (it is Opus-4.5+
-      // only), so only `format` goes in output_config; and sampling params are
-      // still allowed, so temperature comes back. A parser should map the same
-      // sentence the same way every time — that determinism is what the
-      // original Gemini binding had and what keeps the eval reproducible.
-      model: "claude-haiku-4-5",
+      // Keerthan's pick on 2026-12-26, over claude-haiku-4-5: 48 of 48 eval
+      // cases against 47, at about an eighth of the cost. This model takes no
+      // temperature, and thinks (billed as output) unless told not to.
+      model: ASK_MODEL,
       max_tokens: 4096, // a ceiling, not a target: the answer is one small object
-      temperature: 0,
+      thinking: { type: "disabled" },
       output_config: { format: { type: "json_schema", schema: DECIDE_SCHEMA } },
       messages: [{ role: "user", content: buildDecideInstruction(prompt) }],
     });
@@ -101,6 +99,7 @@ export async function POST(request: Request) {
     const query = sanitizeQuery(JSON.parse(text));
     return answer({ query, parsedBy: "model" }, { parsedBy: "model", query });
   } catch (err) {
+    await noteFailure("ask");
     // Every failure here is the same story for the caller — it has to fall back
     // to keyword parsing — but they are very different stories for whoever has
     // to fix it, so they are named and logged rather than flattened into one.

@@ -31,6 +31,8 @@ export class SwiggyAuthError extends Error {
 // Thrown when Swiggy answered 429, or when this app's own meter says the minute
 // is spent. The one failure whose retry makes it worse — so it is never retried
 // here, and it carries how long to wait so the route can say so (Retry-After).
+export class SwiggyCounterUnavailable extends Error {}
+
 export class SwiggyRateLimitError extends Error {
   retryAfterSec: number;
   constructor(retryAfterSec = 60) {
@@ -87,6 +89,7 @@ export const notingFetch = async (url: string | URL, init?: RequestInit): Promis
   const wait = Math.ceil((blockedUntil - Date.now()) / 1000);
   if (wait > 0) throw new SwiggyRateLimitError(wait);
   const take = await takeToken("swiggy:calls", SWIGGY_BUCKET);
+  if (take.unavailable) throw new SwiggyCounterUnavailable("Swiggy counter unavailable");
   if (!take.ok) throw new SwiggyRateLimitError(take.retryAfterSec);
 
   const res = await fetch(url, init);
@@ -128,8 +131,7 @@ export function _resetRateLimitState(): void {
   blockedUntil = 0;
 }
 
-// No token configured → lib/swiggy.ts serves mock data instead, so the deck and
-// the booking flow stay usable in dev exactly as they were before access landed.
+// No token configured → lib/swiggy.ts serves sample data in development.
 export async function swiggyLive(): Promise<boolean> {
   return (await token()) !== null;
 }
@@ -252,6 +254,10 @@ export async function callSwiggyReply<T>(
   try {
     return unwrapReply<T>(await callOnce(bearer, name, args));
   } catch (err) {
+    if (err instanceof SwiggyCounterUnavailable) {
+      await dropSessionIfDead();
+      throw err;
+    }
     if (err instanceof SwiggyRateLimitError || isRateLimited(err)) throw await throttle(err);
     // Drop the session either way: a 401 invalidates it, and a transport error
     // usually means the server expired a session this instance still holds.

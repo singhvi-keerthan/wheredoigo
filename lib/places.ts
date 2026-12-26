@@ -1,46 +1,95 @@
 "use client";
 
-import type { GooglePlace } from "./google";
+import type { GooglePlace, PlaceSuggestion } from "./google";
 import { isAreaResult } from "./geo";
-import { addPhoto, updatePlace, getPlace } from "./store";
 import { searchBias } from "./bias";
 import { ownerHeaders } from "./sync/client";
 
 // Thin client wrappers around the server route handlers. Keep the response
 // types aligned with GooglePlace so the UI maps once.
-export type { GooglePlace };
+export type { GooglePlace, PlaceSuggestion };
 
-export async function searchPlaces(
-  query: string,
-  center?: { lat: number; lng: number },
-  signal?: AbortSignal
-): Promise<{ results: GooglePlace[]; error?: string }> {
+async function ask<T>(path: string, body: object, signal?: AbortSignal): Promise<{ results: T[]; error?: string }> {
+  // By hand, not AbortSignal.any(): iPhones before iOS 17.4 don't have it.
+  const ctrl = new AbortController();
+  const stop = () => ctrl.abort();
+  const timer = setTimeout(stop, 12000);
+  if (signal?.aborted) stop();
+  signal?.addEventListener("abort", stop);
   try {
-    const res = await fetch("/api/places/search", {
+    const res = await fetch(path, {
       method: "POST",
       headers: { "Content-Type": "application/json", ...ownerHeaders() },
-      body: JSON.stringify({ query, ...(center ?? {}) }),
-      signal,
+      body: JSON.stringify(body),
+      signal: ctrl.signal,
     });
     const data = await res.json();
-    return { results: data.results ?? [], error: data.error };
+    return { results: data.results ?? [], error: data.error || (!res.ok ? "fetch_failed" : undefined) };
   } catch {
     return { results: [], error: "fetch_failed" };
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", stop);
   }
 }
 
-export async function getPlaceDetails(
-  placeId: string
-): Promise<GooglePlace | null> {
+// A full lookup by name, for one-off questions: a pasted link's place, a saved
+// restaurant's position. Never call it as someone types; use suggestPlaces.
+export function searchPlaces(query: string, center?: { lat: number; lng: number }, signal?: AbortSignal) {
+  return ask<GooglePlace>("/api/places/search", { query, ...(center ?? {}) }, signal);
+}
+
+// Google bills one typed-then-picked name as a single session, so every
+// keystroke of it carries the same token and the pick closes it.
+export const newSession = () => crypto.randomUUID();
+
+export function suggestPlaces(
+  query: string,
+  session: string,
+  { center, signal, areas }: { center?: { lat: number; lng: number }; signal?: AbortSignal; areas?: boolean } = {}
+) {
+  return ask<PlaceSuggestion>("/api/places/suggest", { query, session, ...(areas ? { areas } : {}), ...(center ?? {}) }, signal);
+}
+
+async function record<T>(placeId: string, session: string, extra = ""): Promise<{ result?: T; partial?: boolean }> {
   try {
-    const res = await fetch(
-      `/api/places/details?placeId=${encodeURIComponent(placeId)}`,
-      { headers: ownerHeaders() }
-    );
-    const data = await res.json();
-    return data.result ?? null;
+    const res = await fetch(`/api/places/details?placeId=${encodeURIComponent(placeId)}&session=${session}${extra}`, {
+      headers: ownerHeaders(),
+      cache: "no-store",
+      signal: AbortSignal.timeout(12000),
+    });
+    return await res.json();
   } catch {
-    return null;
+    return {};
+  }
+}
+
+// The picked suggestion's record. `partial` means today's allowance of full
+// records is spent: name, address and position only, the rest on a later look.
+export async function pickSuggestion(
+  placeId: string,
+  session: string
+): Promise<{ place: GooglePlace; partial: boolean } | null> {
+  const { result, partial } = await record<GooglePlace>(placeId, session);
+  if (result && !partial) pickedDetails.set(placeId, Promise.resolve({ details: result, limited: false }));
+  return result ? { place: result, partial: !!partial } : null;
+}
+
+export async function areaPosition(placeId: string, session: string): Promise<{ lat: number; lng: number } | null> {
+  const { result } = await record<{ lat: number; lng: number }>(placeId, session, "&only=location");
+  return result ? { lat: result.lat, lng: result.lng } : null;
+}
+
+export async function getBasicPlace(placeId: string, signal: AbortSignal): Promise<{ place: GooglePlace | null; limited?: boolean }> {
+  try {
+    const response = await fetch(`/api/places/details?placeId=${encodeURIComponent(placeId)}&only=basic`, {
+      headers: ownerHeaders(), cache: "no-store", signal,
+    });
+    if (response.status === 429) return { place: null, limited: true };
+    const data = await response.json();
+    return { place: data.result ?? null };
+  } catch {
+    return { place: null };
   }
 }
 
@@ -71,7 +120,7 @@ export async function nearbyPlaces(
       body: JSON.stringify({ lat, lng, accuracy }),
     });
     const data = await res.json();
-    return { results: data.results ?? [], error: data.error };
+    return { results: data.results ?? [], error: data.error || (!res.ok ? "fetch_failed" : undefined) };
   } catch {
     return { results: [], error: "fetch_failed" };
   }
@@ -81,7 +130,7 @@ export async function nearbyPlaces(
 // carries — a place name and/or coordinates.
 export async function resolveMapsLink(
   url: string
-): Promise<{ name: string | null; lat: number | null; lng: number | null; error?: string }> {
+): Promise<{ name: string | null; placeId?: string; lat: number | null; lng: number | null; approximate?: boolean; error?: string }> {
   try {
     const res = await fetch("/api/places/resolve", {
       method: "POST",
@@ -94,69 +143,62 @@ export async function resolveMapsLink(
   }
 }
 
-// Enrich-once from Google's fuller record (Place Details): refresh rating /
-// price / hours / area, pull the editorial "lowdown", and attach a cover photo
-// if you don't already have one. Google-derived fields are a cached reference —
-// this never touches your own rating/notes/photos. Fire-and-forget; a miss just
-// leaves the last-known values in place. Called on save and on a stale re-open.
-// In flight per place, for the module's life rather than a component's: the
-// place sheet remounts on every opening, so close-and-reopen during a fetch
-// would otherwise start a second one and attach a second cover photo.
-const enriching = new Set<string>();
+export type OpenedGooglePlace = {
+  details: GooglePlace | null;
+  photo: string | null;
+  limited: boolean;
+};
 
-export async function enrichPlaceFromGoogle(placeId: string, googlePlaceId: string) {
-  if (enriching.has(placeId)) return;
-  enriching.add(placeId);
+const pickedDetails = new Map<string, Promise<{ details: GooglePlace | null; limited: boolean }>>();
+const openedPlaces = new Map<string, Promise<OpenedGooglePlace>>();
+
+async function requestDetails(placeId: string, signal?: AbortSignal) {
   try {
-    await enrichOnce(placeId, googlePlaceId);
-  } finally {
-    enriching.delete(placeId);
-  }
-}
-
-async function enrichOnce(placeId: string, googlePlaceId: string) {
-  const g = await getPlaceDetails(googlePlaceId);
-  if (!g) return;
-  updatePlace(placeId, {
-    googleRating: g.googleRating,
-    googleReviewCount: g.googleReviewCount,
-    googlePriceLevel: g.googlePriceLevel,
-    googleTypes: g.googleTypes,
-    openingPeriods: g.openingPeriods,
-    hoursText: g.hoursText,
-    ...(g.area ? { area: g.area } : {}),
-    ...(g.city ? { city: g.city } : {}),
-    ...(g.summary ? { summary: g.summary } : {}),
-  });
-  // Cover photo: only when Google returns one for this key AND you have no
-  // Google photo yet (your own uploads always lead; this is the fallback).
-  const p = getPlace(placeId);
-  if (g.photoName && p && !p.photos.some((ph) => ph.source === "google")) {
-    // Refused by the photo limit: stay stale, so a later opening asks again
-    // rather than going without a cover until the next refresh.
-    if ((await attachGooglePhoto(placeId, g.photoName)) === "limited") return;
-  }
-  if (getPlace(placeId)) updatePlace(placeId, { enrichedAt: new Date().toISOString() });
-}
-
-// Pull the place's first Google photo once, at save time, and store it locally
-// (source:"google"). Fire-and-forget — a miss just means no cover image.
-export async function attachGooglePhoto(placeId: string, photoName: string | null): Promise<"limited" | void> {
-  if (!photoName) return;
-  try {
-    const res = await fetch(
-      `/api/places/photo?name=${encodeURIComponent(photoName)}`,
-      { headers: ownerHeaders() }
-    );
-    if (res.status === 429) return "limited";
-    const data = await res.json();
-    // Checked again on arrival: another attach may have landed while this one
-    // was in flight, and a place gets one Google cover, not two.
-    if (getPlace(placeId)?.photos.some((ph) => ph.source === "google")) return;
-    if (typeof data.dataUrl === "string" && data.dataUrl.startsWith("data:image/")) {
-      addPhoto(placeId, { dataUrl: data.dataUrl, source: "google", scope: "place", visitId: null });
-    }
+    const response = await fetch(`/api/places/details?placeId=${encodeURIComponent(placeId)}`, {
+      headers: ownerHeaders(), cache: "no-store", signal: signal ?? AbortSignal.timeout(12000),
+    });
+    if (response.status === 429) return { details: null, limited: true };
+    const data = await response.json();
+    return { details: (data.result ?? null) as GooglePlace | null, limited: false };
   } catch {
-    /* no photo — fine */
+    return { details: null, limited: false };
   }
+}
+
+export function loadGoogleDetails(placeId: string, signal?: AbortSignal) {
+  const existing = pickedDetails.get(placeId);
+  if (existing) return existing;
+  const pending = requestDetails(placeId, signal);
+  pickedDetails.set(placeId, pending);
+  void pending.then(({ details }) => {
+    if (!details) pickedDetails.delete(placeId);
+  });
+  return pending;
+}
+
+export function loadGooglePlace(placeId: string): Promise<OpenedGooglePlace> {
+  const existing = openedPlaces.get(placeId);
+  if (existing) return existing;
+  const loaded = (async () => {
+    const result = await (loadGoogleDetails(placeId));
+    const name = result.details?.photoName;
+    if (!name) return { ...result, photo: null };
+    try {
+      const response = await fetch(`/api/places/photo?name=${encodeURIComponent(name)}`, {
+        headers: ownerHeaders(), cache: "no-store", signal: AbortSignal.timeout(12000),
+      });
+      const data = await response.json();
+      return {
+        ...result, limited: response.status === 429,
+        photo: typeof data.dataUrl === "string" && data.dataUrl.startsWith("data:image/") ? data.dataUrl : null,
+      };
+    } catch {
+      return { ...result, photo: null };
+    }
+  })();
+  openedPlaces.set(placeId, loaded);
+  void loaded.then((result) => {
+    if (!result.details || (result.details.photoName && !result.photo)) openedPlaces.delete(placeId);
+  });
+  return loaded;
 }

@@ -9,18 +9,18 @@ import {
   removePlace, useCustomTags, addCustomTag,
 } from "@/lib/store";
 import { TAG_OPTIONS, NAMESPACE_LABELS, namespacesFor, type TagNamespace, type Tag } from "@/lib/types";
-import { stateMeta, priceSigns, directionsUrl, relativeDate, photosSorted, hoursPill } from "@/lib/format";
-import { enrichPlaceFromGoogle } from "@/lib/places";
+import { stateMeta, directionsUrl, relativeDate, photosSorted } from "@/lib/format";
 import { resizeImage } from "@/lib/image";
 import PlaceWizard from "./PlaceWizard";
 import PhotoViewer from "./PhotoViewer";
+import SharePlaceButton from "./SharePlaceButton";
 import PlaceGlyph from "./PlaceGlyph";
 import { useSheetDrag } from "./useSheetDrag";
 import { PoweredBySwiggy } from "./PoweredBySwiggy";
 import OpenInSwiggy from "./OpenInSwiggy";
 import { StateLine, MetaLine, IgDot, WHITE_ACTION, INK_PILL, TAG_CHIP, litPill } from "./placeChrome";
 
-const STALE_MS = 30 * 24 * 60 * 60 * 1000; // re-enrich after ~30 days
+import { googlePhoto, GooglePhotoCredit, GooglePlaceInfo, useGooglePlace } from "./GooglePlaceInfo";
 
 // The photo box takes the cover's own shape, clamped — the swipe card's rule,
 // so a place's photo sits the same way here as on the deck. A portrait phone
@@ -39,7 +39,6 @@ export default function PlaceDetail({ id, onClose }: { id: string | null; onClos
   const place = usePlace(id);
   const customTags = useCustomTags();
   const uploadRef = useRef<HTMLInputElement>(null);
-  const enrichedRef = useRef<string | null>(null);
   const [editingTags, setEditingTags] = useState(false);
   const [editingNote, setEditingNote] = useState(false);
   const [editingReel, setEditingReel] = useState(false);
@@ -49,20 +48,7 @@ export default function PlaceDetail({ id, onClose }: { id: string | null; onClos
   const [ratio, setRatio] = useState<number | null>(null);
   const { sheetRef, handleProps } = useSheetDrag(onClose);
 
-  // Refresh Google rating / price / hours / lowdown + cover photo when a linked
-  // place opens and its cached data is missing or stale (~30 days). Runs once
-  // per place per open; never overwrites your own data.
-  const placeId = place?.id ?? null;
-  const googleId = place?.googlePlaceId ?? null;
-  const enrichedAt = place?.enrichedAt ?? null;
-  useEffect(() => {
-    if (!placeId || !googleId) return;
-    if (enrichedRef.current === placeId) return;
-    const fresh = enrichedAt && Date.now() - new Date(enrichedAt).getTime() < STALE_MS;
-    if (fresh) return;
-    enrichedRef.current = placeId;
-    void enrichPlaceFromGoogle(placeId, googleId);
-  }, [placeId, googleId, enrichedAt]);
+  const { google, ready } = useGooglePlace(place?.googlePlaceId);
 
   // Escape closes the sheet — unless something that opened on top of it
   // (the viewer, the visit form) is taking that key for itself. A field being
@@ -86,13 +72,12 @@ export default function PlaceDetail({ id, onClose }: { id: string | null; onClos
     return () => window.removeEventListener("keydown", onKey);
   }, [open, covered, onClose]);
 
-  if (!place) return null;
+  if (!place || (!ready && !place.photos.some((ph) => ph.source === "mine"))) return null;
   const meta = stateMeta(place);
   const visited = place.status === "visited";
   const photos = photosSorted(place);
-  // Google lists Mon-first. Shown only when the state line can't say the hours
-  // itself (hoursText with no openingPeriods — older records).
-  const todayHours = !hoursPill(place) ? place.hoursText?.[(new Date().getDay() + 6) % 7] : undefined;
+  const referencePhoto = googlePhoto(google);
+  if (referencePhoto) photos.push(referencePhoto);
 
   const hasTag = (t: Tag) => place.tags.some((x) => x.namespace === t.namespace && x.value === t.value);
   const toggleTag = (ns: TagNamespace, value: string) => {
@@ -218,17 +203,17 @@ export default function PlaceDetail({ id, onClose }: { id: string | null; onClos
           // No photo yet: the pin itself, blown up on its own colour — the one
           // place colour on the sheet — and the invitation to give it one.
           <div
-            className="grid h-[184px] w-full place-items-center"
+            className="flex min-h-[78px] w-full items-center px-5 pt-5"
             style={{
               background: `linear-gradient(180deg, color-mix(in srgb, ${meta.color} 28%, var(--sheet)), var(--sheet))`,
               borderTopLeftRadius: "var(--radius-lg)",
               borderTopRightRadius: "var(--radius-lg)",
             }}
           >
-            <div className="flex flex-col items-center gap-3.5 pt-4">
+            <div className="flex items-center gap-3">
               <span
                 className="grid place-items-center"
-                style={{ width: 62, height: 62, borderRadius: 19, background: meta.color, color: "#fff", boxShadow: "0 12px 26px -10px rgba(0,0,0,0.55)" }}
+                style={{ width: 42, height: 42, borderRadius: 12, background: meta.color, color: "#fff", boxShadow: "0 12px 26px -10px rgba(0,0,0,0.55)" }}
               >
                 <PlaceGlyph place={place} size={28} strokeWidth={2} />
               </span>
@@ -236,6 +221,12 @@ export default function PlaceDetail({ id, onClose }: { id: string | null; onClos
                 <Camera size={14} strokeWidth={2.25} /> Add a photo
               </button>
             </div>
+          </div>
+        )}
+
+        {photos[shot]?.source === "google" && (
+          <div className="px-5 text-right" style={{ color: "var(--text-tertiary)" }}>
+            <GooglePhotoCredit authors={google?.details?.photoAuthors} />
           </div>
         )}
 
@@ -263,11 +254,6 @@ export default function PlaceDetail({ id, onClose }: { id: string | null; onClos
               Approximate pin — not the exact spot
             </p>
           )}
-          {todayHours && (
-            <p className="mt-1.5 text-[12px]" style={{ color: "var(--text-tertiary)" }}>
-              Today {todayHours.replace(/^[A-Za-z]+:\s*/, "")}
-            </p>
-          )}
 
           {/* ---- one row: the thing to press, then your calls ---- */}
           <div className="mt-4 flex items-center gap-2">
@@ -278,19 +264,20 @@ export default function PlaceDetail({ id, onClose }: { id: string | null; onClos
             >
               <Navigation size={15} strokeWidth={2.5} fill="currentColor" /> Directions
             </a>
+            <SharePlaceButton key={place.id} place={place} />
             <button
               onClick={() => toggleFavorite(place.id)} aria-label="Favorite" aria-pressed={place.favorite}
-              className="press grid h-12 w-12 shrink-0 place-items-center"
+              className="press flex h-12 shrink-0 flex-col items-center justify-center gap-0.5 px-2 text-[11px]"
               style={place.favorite ? litPill("var(--s-favorite)") : INK_PILL}
             >
-              <Heart size={18} fill={place.favorite ? "currentColor" : "none"} />
+              <Heart size={18} fill={place.favorite ? "currentColor" : "none"} /> Favorite
             </button>
             <button
-              onClick={() => toggleNeverAgain(place.id)} aria-label="Never again" aria-pressed={place.neverAgain}
-              className="press grid h-12 w-12 shrink-0 place-items-center"
+              onClick={() => toggleNeverAgain(place.id)} aria-label="Skip" aria-pressed={place.neverAgain}
+              className="press flex h-12 shrink-0 flex-col items-center justify-center gap-0.5 px-2 text-[11px]"
               style={place.neverAgain ? litPill("var(--s-never)") : INK_PILL}
             >
-              <Ban size={18} />
+              <Ban size={18} /> Skip
             </button>
             {photos.length > 0 && (
               <button onClick={pickPhoto} aria-label="Add a photo" className="press grid h-12 w-12 shrink-0 place-items-center" style={INK_PILL}>
@@ -370,14 +357,7 @@ export default function PlaceDetail({ id, onClose }: { id: string | null; onClos
             )}
           </div>
 
-          {/* ---- the lowdown: Google's line, the research on a place you
-                 haven't been to yet ---- */}
-          {place.summary && (
-            <div className="mt-5">
-              <p className="text-[14.5px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>{place.summary}</p>
-              <p className="mt-1 text-[11px]" style={{ fontFamily: "var(--font-mono)", color: "var(--text-tertiary)" }}>via Google</p>
-            </div>
-          )}
+          <GooglePlaceInfo google={google} className="mt-6" />
 
           {/* ---- tags: the map's chips, edited in place ---- */}
           <div className="mt-6">
@@ -450,15 +430,11 @@ export default function PlaceDetail({ id, onClose }: { id: string | null; onClos
                 <Check size={15} strokeWidth={2.5} /> Been here? Log it
               </button>
             )}
-            <p className="mt-2.5 text-[12px]" style={{ fontFamily: "var(--font-mono)", color: "var(--text-tertiary)" }}>
-              {[
-                place.googleRating != null ? `★ ${place.googleRating.toFixed(1)}` : "Unrated",
-                place.googlePriceLevel != null ? priceSigns(place.googlePriceLevel) : null,
-                place.source === "swiggy" ? "Swiggy" : "Google",
-              ]
-                .filter(Boolean)
-                .join(" · ")}
-            </p>
+            {place.swiggyRating != null && (
+              <p className="mt-1 text-[12px]" style={{ color: "var(--text-secondary)", fontFamily: "var(--font-mono)" }}>
+                Swiggy · ★ {place.swiggyRating.toFixed(1)}
+              </p>
+            )}
             {/* Swiggy credit — saved, but the reference data is still Swiggy's. */}
             {place.source === "swiggy" && <PoweredBySwiggy className="mt-1" />}
           </div>
@@ -512,6 +488,8 @@ export default function PlaceDetail({ id, onClose }: { id: string | null; onClos
     {viewerIndex !== null && (
       <PhotoViewer
         name={place.name}
+        placeId={place.id}
+        googleAuthors={google?.details?.photoAuthors}
         photos={photos}
         startIndex={viewerIndex}
         onClose={() => setViewerIndex(null)}

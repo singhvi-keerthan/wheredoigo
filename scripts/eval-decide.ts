@@ -13,7 +13,7 @@
  * over-eager open-now.
  */
 import Anthropic from "@anthropic-ai/sdk";
-import { buildDecideInstruction, DECIDE_SCHEMA, sanitizeQuery } from "../lib/decide-prompt";
+import { ASK_MODEL, buildDecideInstruction, DECIDE_SCHEMA, sanitizeQuery } from "../lib/decide-prompt";
 import { parseFallback } from "../lib/decide-fallback";
 import type { DecideQuery } from "../lib/decide";
 
@@ -176,17 +176,26 @@ const DEFAULT_LIMIT = 10;
 
 const client = new Anthropic();
 
+// --model <id> grades another model on the same cases. Dollars per million
+// tokens, in and out, from platform.claude.com/docs/en/about-claude/pricing.
+const OLDER = "claude-haiku-4-5";
+const PRICES: Record<string, [number, number]> = { [OLDER]: [1, 5], "claude-haiku-5-5": [0.1, 0.5] };
+const modelArg = process.argv.indexOf("--model");
+const MODEL = modelArg > -1 ? process.argv[modelArg + 1] : ASK_MODEL;
+const spent = { in: 0, out: 0 };
+
 async function callModel(prompt: string): Promise<DecideQuery> {
   // Must mirror app/api/decide/route.ts exactly — same model, same knobs — or
-  // the harness stops measuring what ships. See that file for why `effort` is
-  // absent and `temperature` is present on this model.
+  // the harness stops measuring what ships.
   const message = await client.messages.create({
-    model: "claude-haiku-4-5",
+    model: MODEL,
     max_tokens: 4096,
-    temperature: 0,
+    ...(MODEL === OLDER ? { temperature: 0 } : { thinking: { type: "disabled" as const } }),
     output_config: { format: { type: "json_schema", schema: DECIDE_SCHEMA } },
     messages: [{ role: "user", content: buildDecideInstruction(prompt) }],
   });
+  spent.in += message.usage.input_tokens;
+  spent.out += message.usage.output_tokens;
   if (message.stop_reason === "refusal") throw new Error("refused");
   const text = message.content.find((b) => b.type === "text")?.text;
   if (!text) throw new Error("no output");
@@ -257,17 +266,25 @@ async function main() {
     return;
   }
 
+  if (!PRICES[MODEL]) {
+    console.error(`✗ No price listed for ${MODEL} — add it to PRICES first.`);
+    process.exit(1);
+  }
   if (!process.env.ANTHROPIC_API_KEY) {
     console.error("✗ ANTHROPIC_API_KEY is not set — cannot run the eval (use --offline for the fallback parser).");
     process.exit(1);
   }
 
   let pass = 0;
+  const took: number[] = [];
   const failed: { prompt: string; fails: string[] }[] = [];
 
   const graded = await mapPool(cases, CONCURRENCY, async (c) => {
+    const t0 = Date.now();
     try {
-      return { c, fails: grade(await callWithRetry(c.prompt), c) };
+      const got = await callWithRetry(c.prompt);
+      took.push(Date.now() - t0);
+      return { c, fails: grade(got, c) };
     } catch (e) {
       return { c, fails: [`ERROR: ${(e as Error).message}`] };
     }
@@ -286,6 +303,10 @@ async function main() {
 
   const rate = ((pass / cases.length) * 100).toFixed(1);
   console.log(`\n── ${pass}/${cases.length} passed (${rate}%) ──`);
+  const [pin, pout] = PRICES[MODEL] ?? [0, 0];
+  const each = (spent.in * pin + spent.out * pout) / 1e6 / cases.length;
+  const ms = took.sort((a, b) => a - b);
+  console.log(`${MODEL}: ${spent.in} in, ${spent.out} out, $${(each * 1000).toFixed(2)} per 1,000 asks, median ${ms[ms.length >> 1]} ms`);
   process.exit(failed.length ? 1 : 0);
 }
 

@@ -1,14 +1,21 @@
-import { put } from "@vercel/blob";
+import { del, put } from "@vercel/blob";
 import { crossOrigin, forbidden, unauthorized, ownerFrom, ownerTag, logEvent } from "@/lib/api-guard";
-import { chargeMiss, rateLimit, clientIp, tooMany } from "@/lib/ratelimit";
-import { LIMITS, photoQuota, recordPhoto } from "@/lib/quota";
+import { reserveGuess } from "@/lib/keyGuess";
+import { libraryId, loginKeysConfigured, ownsPhotoPath } from "@/lib/loginKeys";
+import { rateLimit, clientIp, tooMany } from "@/lib/ratelimit";
+import { LIMITS, photoQuota } from "@/lib/quota";
 import { photoBlobPutOptions } from "@/lib/photoBlob";
-import { ensureSchema, ownerExists } from "@/lib/sync/db";
+import { PHOTO_REMOVALS_PER_REQUEST, validPhotoId, validPhotoRemoval } from "@/lib/photoRemovals";
+import {
+  acceptPhotoRemovals, accountForUploadedPhoto, ensureSchema, finishPhotoDeletes, openLibrary,
+  pendingPhotoDeletes, photoRetired, type Library,
+} from "@/lib/sync/db";
 
 // Photo bytes for cross-device sync. The Blob store is PRIVATE, so bytes are
 // never publicly reachable — uploads and reads both go through here, gated by
-// the same passphrase bearer as /api/sync. Blobs are pathed `<owner>/<photoId>`
-// so a caller can only touch its own owner's photos.
+// the same bearer as /api/sync. Blobs are pathed `<library id>/<photoId>`
+// (`<bearer>/<photoId>` for older ones) so a caller can only touch its own
+// library's photos.
 //
 // Uploads are the expensive direction — they are the only route in the app that
 // writes bytes Keerthan is billed to store, and they used to have no size cap,
@@ -16,8 +23,7 @@ import { ensureSchema, ownerExists } from "@/lib/sync/db";
 
 const TOKEN = process.env.BLOB_READ_WRITE_TOKEN;
 
-// Deliberately tighter than sync's: a person adding photos to places does so a
-// handful at a time, and each one costs storage that does not get released.
+// Photo writes are usually a handful at a time.
 const UPLOAD = { limit: 120, windowSec: 3600 };
 const READ = { limit: 600, windowSec: 3600 };
 
@@ -32,16 +38,20 @@ export async function POST(request: Request) {
   const limited = await rateLimit(`photo:up:${clientIp(request)}`, UPLOAD.limit, UPLOAD.windowSec);
   if (!limited.ok) {
     logEvent("photo", "rate_limited", { owner: ownerTag(own), count: limited.count, limit: limited.limit });
-    return tooMany();
+    return tooMany(limited);
   }
 
   // Storage is for libraries that exist. Any 64-hex string has the shape of a
   // key, and records always sync before photos do, so a real device is already
   // registered by the time it gets here.
+  const guess = await reserveGuess(request, own);
+  if (guess.refusal) return guess.refusal;
+  let library: Library;
   try {
     await ensureSchema();
-    if (!(await ownerExists(own))) {
-      if (!(await chargeMiss(request)).ok) return tooMany();
+    library = await openLibrary(own);
+    if (library.exists) await guess.real();
+    else {
       logEvent("photo", "unknown_library", { owner: ownerTag(own) });
       return forbidden();
     }
@@ -67,7 +77,7 @@ export async function POST(request: Request) {
   }
   const id = body.id ?? "";
   const m = /^data:([^;,]+);base64,(.+)$/.exec(body.dataUrl ?? "");
-  if (!/^[A-Za-z0-9._-]+$/.test(id) || !m) return Response.json({ error: "bad_request" }, { status: 400 });
+  if (!validPhotoId(id) || !m) return Response.json({ error: "bad_request" }, { status: 400 });
 
   // Only real image types get stored. Without this the route would happily hold
   // arbitrary bytes under an image content-type of the caller's choosing.
@@ -83,22 +93,28 @@ export async function POST(request: Request) {
   }
 
   try {
-    const quota = await photoQuota(own, id, bytes.byteLength);
+    if (await photoRetired(library, id)) return Response.json({ error: "photo_removed" }, { status: 409 });
+    const quota = await photoQuota(library.id, id, bytes.byteLength);
     if (!quota.ok) {
       logEvent("photo", "quota_bytes", { owner: ownerTag(own), used: quota.used, limit: quota.limit });
       return Response.json({ error: "quota_exceeded", used: quota.used, limit: quota.limit }, { status: 507 });
     }
 
-    const res = await put(`${own}/${id}`, bytes, photoBlobPutOptions(TOKEN, m[1]));
+    const res = await put(`${library.id}/${id}`, bytes, photoBlobPutOptions(TOKEN, m[1]));
 
-    // Accounting comes after the write lands, so a failed upload never eats
-    // quota — and it gets its OWN catch, because the bytes are already stored
-    // and billed by this point. Failing the request here would tell the client
-    // the upload failed, leave blobUrl unset, and make it re-upload the same
-    // photo on every future sync. Under-counting by one photo is the cheaper
-    // wrong answer, and the log line is how it gets noticed.
+    // Deleted while this was uploading: the bytes must not outlive the library.
+    // If that cannot be checked, the upload still counts as done.
+    const after = await openLibrary(own).catch(() => null);
+    if (after?.deleted) {
+      await del(res.url, { token: TOKEN });
+      return forbidden();
+    }
+
+    // Account only for completed uploads, under the same fence as removals.
     try {
-      await recordPhoto(own, id, bytes.byteLength);
+      if (!await accountForUploadedPhoto(after ?? library, id, bytes.byteLength)) {
+        return Response.json({ error: "photo_removed" }, { status: 409 });
+      }
     } catch (err) {
       logEvent("photo", "usage_write_failed", { owner: ownerTag(own), bytes: bytes.byteLength, err: String(err).slice(0, 120) });
     }
@@ -111,7 +127,44 @@ export async function POST(request: Request) {
   }
 }
 
-// GET ?url=<blobUrl> → the photo bytes (proxied; caller must own the path)
+export async function DELETE(request: Request) {
+  if (crossOrigin(request)) return forbidden();
+  if (!TOKEN) return Response.json({ error: "blob_disabled" }, { status: 503 });
+  const own = ownerFrom(request);
+  if (!own) return unauthorized();
+  const limited = await rateLimit(`photo:remove:${clientIp(request)}`, UPLOAD.limit, UPLOAD.windowSec);
+  if (!limited.ok) return tooMany(limited);
+
+  const body = await request.json().catch(() => null);
+  if (!Array.isArray(body?.removals) || body.removals.length > PHOTO_REMOVALS_PER_REQUEST ||
+      !body.removals.every(validPhotoRemoval)) {
+    return Response.json({ error: "bad_request" }, { status: 400 });
+  }
+  const guess = await reserveGuess(request, own);
+  if (guess.refusal) return guess.refusal;
+  try {
+    await ensureSchema();
+    const library = await openLibrary(own);
+    if (!library.exists) return forbidden();
+    await guess.real();
+
+    const accepted = await acceptPhotoRemovals(library, body.removals);
+    const files = await pendingPhotoDeletes(library);
+    if (files.length) {
+      const prefixes = loginKeysConfigured() ? [own, libraryId(own)] : [own];
+      const paths = files.flatMap(({ photo_id }) =>
+        validPhotoId(photo_id) ? prefixes.map((prefix) => `${prefix}/${photo_id}`) : []);
+      if (paths.length) await del(paths, { token: TOKEN, abortSignal: AbortSignal.timeout(8000) });
+      await finishPhotoDeletes(library, files);
+    }
+    return Response.json({ accepted });
+  } catch {
+    logEvent("photo", "removal_failed", { owner: ownerTag(own) });
+    return Response.json({ error: "removal_failed" }, { status: 503 });
+  }
+}
+
+// GET ?id=<photoId>, X-Photo-Url: <blobUrl> → the photo bytes (proxied; caller must own the path)
 export async function GET(request: Request) {
   if (crossOrigin(request)) return forbidden();
   if (!TOKEN) return Response.json({ error: "blob_disabled" }, { status: 503 });
@@ -120,9 +173,10 @@ export async function GET(request: Request) {
   if (!own) return unauthorized();
 
   const limited = await rateLimit(`photo:get:${clientIp(request)}`, READ.limit, READ.windowSec);
-  if (!limited.ok) return tooMany();
+  if (!limited.ok) return tooMany(limited);
 
-  const url = new URL(request.url).searchParams.get("url") ?? "";
+  // The address form is for tabs open since before the link moved to a header.
+  const url = request.headers.get("x-photo-url") ?? new URL(request.url).searchParams.get("url") ?? "";
   let target: URL;
   try {
     target = new URL(url);
@@ -142,7 +196,10 @@ export async function GET(request: Request) {
     logEvent("photo", "foreign_host", { owner: ownerTag(own), host: target.hostname.slice(0, 60) });
     return forbidden();
   }
-  if (!target.pathname.startsWith(`/${own}/`)) return forbidden(); // only your own owner's blobs
+  const guess = await reserveGuess(request, own);
+  if (guess.refusal) return guess.refusal;
+  if (!ownsPhotoPath(target.pathname, own)) return forbidden(); // only your own library's blobs
+  await guess.real();
 
   try {
     const r = await fetch(target, { headers: { Authorization: `Bearer ${TOKEN}` } });

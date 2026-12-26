@@ -116,9 +116,10 @@ export function geoEverGranted(): boolean {
 //   denied      — the person said no, or said no once in the past. The browser
 //                 will not ask again; only Settings can undo it.
 //   unavailable — no geolocation API, or the fix failed/timed out. Retryable.
-export type GeoStatus = "locating" | "granted" | "denied" | "unavailable";
+//   idle        — nothing has asked yet, so there is nothing to report.
+export type GeoStatus = "idle" | "locating" | "granted" | "denied" | "unavailable";
 
-let geoStatus: GeoStatus = "locating";
+let geoStatus: GeoStatus = "idle";
 const geoListeners = new Set<() => void>();
 
 export function noteGeoStatus(s: GeoStatus) {

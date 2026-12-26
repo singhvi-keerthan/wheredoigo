@@ -5,17 +5,15 @@ import {
   Star,
   MapPin,
   MapPinOff,
-  Clock,
   Navigation,
-  CalendarClock,
   SquarePen,
   BadgePercent,
   ExternalLink,
 } from "lucide-react";
-import { isOpenNow, displayState, type Place, type Visit } from "@/lib/types";
+import { displayState, type Place, type Visit } from "@/lib/types";
 import { presentableReasons } from "@/lib/cardReasons";
 import { swiggyDirectionsUrl, swiggyRestaurantUrl, offersBesidesDeal } from "@/lib/swiggyClient";
-import { coverPhoto, photosSorted, leadRating, leadPrice, stateMeta, hoursPill, directionsUrl } from "@/lib/format";
+import { coverPhoto, photosSorted, leadRating, leadPrice, stateMeta, directionsUrl } from "@/lib/format";
 import type { DeckCard } from "@/lib/deck";
 import { coverShape, coverUsable } from "@/lib/covers";
 import { PoweredBySwiggy } from "./PoweredBySwiggy";
@@ -38,7 +36,7 @@ const PHOTO_DEFAULT = 0.8;
 // A place with no picture at all gets the short band instead: a half-screen of
 // monogrammed gradient is a void, and the card is better off leading with what
 // it actually knows about the place.
-const PHOTO_NONE = 1.5;
+const PHOTO_NONE = 3.2;
 
 // Where the photo pager's tap zones start — below the progress dots, which is
 // all that sits on the photo now. It was 92px when the wordmark and the lens
@@ -86,7 +84,6 @@ type CardView = {
   chips: string[]; // cuisine/staple tags, or Swiggy cuisines
   reasons: string[];
   open: boolean | null;
-  hours: { label: string; color: string } | null;
   badge: { label: string; color: string };
 };
 
@@ -97,13 +94,13 @@ function savedView(place: Place, reasons: string[], distanceKm: number | null): 
   const chips = place.tags
     .filter((t) => t.namespace === "cuisine" || t.namespace === "staple")
     .map((t) => t.value);
-  const open = isOpenNow(place.openingPeriods);
+  const open = reasons.includes("Open now") ? true : null;
   return {
     name: place.name,
     cover: cover?.dataUrl ?? null,
     ratingValue: rating.value,
     ratingMine: rating.mine,
-    ratingCount: rating.mine ? null : (place.googleReviewCount ?? null),
+    ratingCount: null,
     deal: null,
     priceLabel: leadPrice(place).label,
     area: place.area ?? null,
@@ -119,7 +116,6 @@ function savedView(place: Place, reasons: string[], distanceKm: number | null): 
       open,
     }),
     open,
-    hours: hoursPill(place),
     badge: { label: meta.label, color: meta.color },
   };
 }
@@ -142,7 +138,6 @@ function newView(card: Extract<DeckCard, { kind: "new" }>): CardView {
     chips: cuisinesWorthShowing(r.cuisines),
     reasons: presentableReasons(card.reasons, { ratingValue: r.rating, ratingMine: false, badge: "new", open: null }),
     open: null,
-    hours: null,
     badge: { label: "New · Swiggy", color: "var(--accent)" },
   };
 }
@@ -317,13 +312,12 @@ function SavedBody({
 }) {
   const visit = lastNotedVisit(place.visits);
   const tags = place.tags.map((t) => t.value);
-  const hasStory = Boolean(place.summary || place.notes.trim() || visit);
+  const hasStory = Boolean(place.notes.trim() || visit);
 
   return (
     <>
       {hasStory && (
         <Section title="The story">
-          {place.summary && <Prose>{place.summary}</Prose>}
           {place.notes.trim() && (
             <p
               className="mt-3 border-l-2 pl-3 text-[14px] leading-[1.55]"
@@ -358,16 +352,6 @@ function SavedBody({
         )}
       </Section>
 
-      {place.hoursText && place.hoursText.length > 0 && (
-        <Section title="Hours">
-          <div className="text-[13px] leading-[1.7]" style={{ color: "var(--text-secondary)", fontFamily: "var(--font-mono)" }}>
-            {place.hoursText.map((line) => (
-              <div key={line}>{line}</div>
-            ))}
-          </div>
-        </Section>
-      )}
-
       <Section title="Go">
         <ActionButton
           href={directionsUrl(place)}
@@ -397,7 +381,6 @@ function SavedBody({
 function NewBody({
   card,
   reasonsShown,
-  onBook,
 }: {
   card: Extract<DeckCard, { kind: "new" }>;
   // Whether the header printed reason chips (after lib/cardReasons.ts
@@ -405,7 +388,6 @@ function NewBody({
   // cuisine section below would say them twice — the check has to read the
   // same filtered list the header used, not the raw deck reasons.
   reasonsShown: boolean;
-  onBook: () => void;
 }) {
   const { r } = card;
   const highlights = highlightsWorthShowing(r.highlights ?? []);
@@ -464,11 +446,6 @@ function NewBody({
             label="Directions"
           />
           <ActionButton
-            onClick={onBook}
-            icon={<CalendarClock size={14} strokeWidth={2.5} />}
-            label="Book a table"
-          />
-          <ActionButton
             href={swiggyRestaurantUrl(r.id, r.name, r.area)}
             icon={<ExternalLink size={14} strokeWidth={2.5} />}
             label="Open in Swiggy"
@@ -503,7 +480,6 @@ export default function SwipeCard({
   interactive = true,
   entering = false,
   onOpenDetails,
-  onBook,
   wasDrag,
 }: {
   card: DeckCard;
@@ -516,7 +492,6 @@ export default function SwipeCard({
   // zoom coming to rest) instead of just being there.
   entering?: boolean;
   onOpenDetails: () => void; // saved cards → the full place screen
-  onBook: () => void; // new cards → the Swiggy booking flow
   // "the gesture that just ended was a drag" — the pager asks before paging so
   // a swipe can never double as a tap. See useCardSwipe.
   wasDrag?: () => boolean;
@@ -678,7 +653,7 @@ export default function SwipeCard({
             </span>
             {v.open === true && (
               <span className="ml-1 text-[11px] font-medium" style={{ color: "var(--s-watchlist)" }}>
-                · Open now
+                · Open now · Google Maps
               </span>
             )}
           </div>
@@ -718,12 +693,6 @@ export default function SwipeCard({
                 {v.area || "Location unknown"}
                 {v.approx && v.area ? " · approx." : ""}
                 {v.distanceKm != null ? ` · ${distanceLabel(v.distanceKm)}` : ""}
-              </span>
-            )}
-            {v.hours && (
-              <span className="inline-flex items-center gap-1" style={{ color: v.hours.color }}>
-                <Clock size={10} strokeWidth={2} />
-                {v.hours.label}
               </span>
             )}
           </div>
@@ -771,7 +740,7 @@ export default function SwipeCard({
           {card.kind === "saved" ? (
             <SavedBody place={card.place} onOpenDetails={onOpenDetails} />
           ) : (
-            <NewBody card={card} reasonsShown={v.reasons.length > 0} onBook={onBook} />
+            <NewBody card={card} reasonsShown={v.reasons.length > 0} />
           )}
         </div>
       </div>

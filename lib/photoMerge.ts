@@ -1,5 +1,31 @@
 import type { Photo } from "./types";
 
+// Showing a visit photo on the public map is its own edit: the newest choice
+// wins, whichever copy of the place is newer. Otherwise an unrelated edit on a
+// device that missed the change would show a hidden photo again.
+function newestPublish(photo: Photo, other: Photo): Photo {
+  if ((other.publicOnMapAt ?? "") <= (photo.publicOnMapAt ?? "")) return photo;
+  return { ...photo, publicOnMap: other.publicOnMap === true, publicOnMapAt: other.publicOnMapAt };
+}
+
+// The other way round: this copy of the place is out of date, but it may hold a
+// newer choice. Returns `stored` itself when it doesn't.
+export function takePublishChoices(stored: unknown, incoming: unknown): unknown {
+  const photosOf = (value: unknown) => {
+    const photos = (value as { photos?: unknown } | null)?.photos;
+    return Array.isArray(photos) ? photos.filter((ph): ph is Photo => typeof ph?.id === "string") : [];
+  };
+  const byId = new Map(photosOf(incoming).map((ph) => [ph.id, ph]));
+  let changed = false;
+  const photos = photosOf(stored).map((ph) => {
+    const other = byId.get(ph.id);
+    const next = other ? newestPublish(ph, other) : ph;
+    changed ||= next !== ph;
+    return next;
+  });
+  return changed ? { ...(stored as object), photos } : stored;
+}
+
 // A place record is last-write-wins, but a photo's two payload handles are not
 // competing edits: dataUrl is the bytes this device has, while blobUrl is the
 // server handle another device may have added after upload. Keep the
@@ -9,14 +35,21 @@ export function mergePhotoHandles(authoritative: Photo[], supplemental: Photo[])
   if (!authoritative.length || !supplemental.length) return authoritative;
   const byId = new Map(supplemental.map((photo) => [photo.id, photo]));
   let changed = false;
-  const merged = authoritative.map((photo) => {
-    const other = byId.get(photo.id);
-    if (!other) return photo;
+  const merged = authoritative.map((original) => {
+    const other = byId.get(original.id);
+    if (!other) return original;
+    const photo = newestPublish(original, other);
+    changed ||= photo !== original;
     const dataUrl = photo.dataUrl || other.dataUrl;
     const blobUrl = photo.blobUrl || other.blobUrl;
     if (dataUrl === photo.dataUrl && blobUrl === photo.blobUrl) return photo;
     changed = true;
-    return { ...photo, dataUrl, ...(blobUrl ? { blobUrl } : {}) };
+    return {
+      ...photo,
+      dataUrl,
+      ...(blobUrl ? { blobUrl } : {}),
+      ...(!photo.blobUrl && other.blobPending && blobUrl ? { blobPending: true } : {}),
+    };
   });
   return changed ? merged : authoritative;
 }
@@ -42,9 +75,11 @@ export function preserveStoredPhotoHandles(incoming: unknown, stored: unknown): 
   // later stripped push, and the row kept 400–900K chars per photo for good.
   const storedById = new Map((prev.photos as Photo[]).map((photo) => [photo.id, photo]));
   let changed = false;
-  const withHandles = (next.photos as Photo[]).map((photo) => {
-    const stored = storedById.get(photo.id);
-    if (!stored) return photo;
+  const withHandles = (next.photos as Photo[]).map((original) => {
+    const stored = storedById.get(original.id);
+    if (!stored) return original;
+    const photo = newestPublish(original, stored);
+    changed ||= photo !== original;
     if (!photo.blobUrl && stored.blobUrl) {
       changed = true;
       return { ...photo, blobUrl: stored.blobUrl };

@@ -1,10 +1,10 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState, type ComponentProps } from "react";
 import { X, AlertTriangle, KeyRound, Copy, Check } from "lucide-react";
 import { useSheetDrag } from "./useSheetDrag";
 import {
-  connectAs,
+  connectAs, CopyDeclined, RecoveryConflict,
   resolveAccount,
   resolveOwner,
   type PhraseProbe,
@@ -29,9 +29,13 @@ import { generatePhrase } from "@/lib/phrase";
 // 12 places" or "this creates a new map" instead of making someone declare
 // which one they meant and silently doing the wrong thing if they were wrong.
 
-export type SignUpReason = "add" | "swipe" | "ask";
+export type SignUpReason = "signin" | "add" | "swipe" | "ask";
 
 const WHY: Record<SignUpReason, { title: string; line: string }> = {
+  signin: {
+    title: "Your map, on this phone",
+    line: "Sign in with your phone number and password. If you’re new, this creates your map.",
+  },
   add: {
     title: "Save it to your map",
     line: "You’re about to add your first place. A map has to belong to someone — this takes a phone number and a password.",
@@ -66,10 +70,12 @@ export default function SignUpSheet({
   const [step, setStep] = useState<Step>("form");
   const [phone, setPhone] = useState("");
   const [password, setPassword] = useState("");
+  const [repeatPassword, setRepeatPassword] = useState("");
   const [phrase, setPhrase] = useState("");
-  const [probe, setProbe] = useState<PhraseProbe | null>(null);
+  const [probe, setProbe] = useState<(PhraseProbe & { method: "account" | "phrase" }) | null>(null);
   const [busy, setBusy] = useState(false);
   const [recovery, setRecovery] = useState("");
+  const recoveryAttempt = useRef<{ owner: string; phrase: string } | null>(null);
   const [copied, setCopied] = useState(false);
 
   useEffect(() => {
@@ -84,6 +90,7 @@ export default function SignUpSheet({
   // answer is shown first, which is the difference between joining your own map
   // and silently starting a second empty one next to it.
   const check = async () => {
+    if (busy) return;
     const bad = phoneProblem(phone) ?? passwordProblem(password, phone);
     if (bad) {
       onToast(bad);
@@ -91,7 +98,7 @@ export default function SignUpSheet({
     }
     setBusy(true);
     try {
-      setProbe(await resolveAccount(phone, password));
+      setProbe({ ...await resolveAccount(phone, password), method: "account" });
       setStep("confirm");
     } catch {
       onToast("Couldn’t reach the server — check your connection");
@@ -111,7 +118,7 @@ export default function SignUpSheet({
         onToast("No map opens with that phrase");
         return;
       }
-      setProbe(found);
+      setProbe({ ...found, method: "phrase" });
       setStep("confirm");
     } catch {
       onToast("Couldn’t reach the server — check your connection");
@@ -121,16 +128,20 @@ export default function SignUpSheet({
   };
 
   const commit = async () => {
-    if (!probe) return;
+    if (!probe || busy) return;
+    if (!probe.exists && probe.method === "account" && repeatPassword !== password) {
+      onToast("Passwords don’t match.");
+      return;
+    }
     setBusy(true);
     try {
-      if (phrase) {
+      if (probe.method === "phrase") {
         await connectAs(probe.owner, { phrase, legacy: probe.legacy });
         onToast("Signed in — merging your map in");
         onDone();
         return;
       }
-      if (probe.exists) {
+      if (probe.exists && recoveryAttempt.current?.owner !== probe.owner) {
         await connectAs(probe.owner, { phone });
         onToast("Signed in — merging your map in");
         onDone();
@@ -140,12 +151,16 @@ export default function SignUpSheet({
       // against this owner, so "there is no password reset" stops being the end
       // of the story — a phone number and a password are two things a person
       // can lose at once, and everything they save is behind both.
-      const mint = generatePhrase();
-      await connectAs(probe.owner, { phone, recovery: mint });
+      if (recoveryAttempt.current?.owner !== probe.owner) {
+        recoveryAttempt.current = { owner: probe.owner, phrase: generatePhrase() };
+      }
+      const mint = recoveryAttempt.current.phrase;
+      await connectAs(probe.owner, { phone, recovery: mint, create: true });
       setRecovery(mint);
       setStep("recovery");
-    } catch {
-      onToast("Couldn’t sign in — try again");
+    } catch (err) {
+      if (err instanceof RecoveryConflict) recoveryAttempt.current = null;
+      onToast(err instanceof CopyDeclined ? "Nothing was copied" : "Couldn’t sign in. Try again.");
     } finally {
       setBusy(false);
     }
@@ -222,27 +237,22 @@ export default function SignUpSheet({
               inputMode="numeric"
               autoComplete="tel"
               value={phone}
+              disabled={busy}
               onChange={(e) => setPhone(e.target.value)}
               placeholder="Phone number"
               className="mb-2 w-full rounded-[12px] px-3.5 py-3 text-[16px] outline-none"
               style={field}
             />
-            <input
-              // A password people will retype on a second phone, so nothing that
-              // silently rewrites it: no autocapitalise, no autocorrect.
-              type="password"
-              autoCapitalize="none"
-              autoCorrect="off"
+            <PasswordBox
               autoComplete="current-password"
-              spellCheck={false}
               value={password}
+              disabled={busy}
               onChange={(e) => setPassword(e.target.value)}
               onKeyDown={(e) => e.key === "Enter" && void check()}
               placeholder="Password"
-              className="w-full rounded-[12px] px-3.5 py-3 text-[16px] outline-none"
               style={field}
             />
-            <p className="mt-2 flex gap-1.5 text-[12px] leading-snug" style={{ color: "var(--text-tertiary)" }}>
+            <p className="mt-2 flex gap-1.5 text-[12px] leading-snug" style={{ color: "var(--text-secondary)" }}>
               <AlertTriangle size={13} className="mt-[1px] shrink-0" style={{ color: "oklch(0.75 0.15 85)" }} />
               <span>
                 No code is sent and your number isn’t verified — it names your map, and Keerthan can see that you signed up.
@@ -259,6 +269,7 @@ export default function SignUpSheet({
             </button>
             <button
               onClick={() => setStep("phrase")}
+              disabled={busy}
               className="press mt-2.5 flex w-full items-center justify-center gap-1.5 text-[12.5px]"
               style={{ color: "var(--text-tertiary)" }}
             >
@@ -347,16 +358,29 @@ export default function SignUpSheet({
                 <>
                   <span style={{ fontFamily: "var(--font-mono)", color: "var(--text-secondary)" }}>{probe.places}</span>{" "}
                   {probe.places === 1 ? "place" : "places"} already saved
-                  {phone && !phrase ? ` under ${displayPhone(phone)}` : ""}. Signing in merges that map with anything on this
+                  {phone && probe.method === "account" ? ` under ${displayPhone(phone)}` : ""}. Signing in merges that map with anything on this
                   device.
                 </>
               ) : (
                 <>
-                  This creates a new map{phone ? ` for ${displayPhone(phone)}` : ""}. Nothing is saved under it yet — what you
-                  add from here is yours.
+                  No map opens with {phone ? displayPhone(phone) : "that"} and this password. If you already have one, go
+                  back and check the password. If not, this creates your map.
                 </>
               )}
             </p>
+            {!probe.exists && probe.method === "account" && (
+              <div className="mb-2">
+                <PasswordBox
+                  autoComplete="new-password"
+                  value={repeatPassword}
+                  disabled={busy}
+                  onChange={(e) => setRepeatPassword(e.target.value)}
+                  onKeyDown={(e) => e.key === "Enter" && void commit()}
+                  placeholder="Repeat password"
+                  style={field}
+                />
+              </div>
+            )}
             <button
               onClick={() => void commit()}
               disabled={busy}
@@ -368,7 +392,8 @@ export default function SignUpSheet({
             <button
               onClick={() => {
                 setProbe(null);
-                setStep(phrase ? "phrase" : "form");
+                setRepeatPassword("");
+                setStep(probe.method === "phrase" ? "phrase" : "form");
               }}
               disabled={busy}
               className="press mt-2 w-full rounded-[12px] py-2.5 text-[14px] font-semibold"
@@ -379,6 +404,29 @@ export default function SignUpSheet({
           </>
         )}
       </div>
+    </div>
+  );
+}
+
+function PasswordBox(props: Pick<ComponentProps<"input">, "autoComplete" | "value" | "disabled" | "onChange" | "onKeyDown" | "placeholder" | "style">) {
+  const [visible, setVisible] = useState(false);
+  return (
+    <div className="relative">
+      <input
+        {...props}
+        type={visible ? "text" : "password"}
+        aria-label={props.placeholder}
+        autoCapitalize="none"
+        autoCorrect="off"
+        spellCheck={false}
+        className="w-full rounded-[12px] py-3 pl-3.5 pr-20 text-[16px] outline-none"
+      />
+      <button type="button" onClick={() => setVisible(!visible)}
+        aria-label={`${visible ? "Hide" : "Show"} ${props.placeholder?.toLowerCase()}`}
+        className="press absolute inset-y-0 right-0 px-3.5 text-[13px] font-semibold"
+        style={{ color: "var(--text-secondary)" }}>
+        {visible ? "Hide" : "Show"}
+      </button>
     </div>
   );
 }

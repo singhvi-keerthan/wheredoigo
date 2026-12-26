@@ -1,5 +1,6 @@
 import { FIELD_MASK_SEARCH, mapGooglePlace } from "@/lib/google";
 import { crossOrigin, forbidden } from "@/lib/api-guard";
+import { noteFailure, serviceFault } from "@/lib/health";
 import { paidGate, validLatLng } from "@/lib/paidGate";
 
 // Nearby Search (New), distance-ranked in a circle sized to the GPS fix's own
@@ -48,12 +49,14 @@ export async function POST(request: Request) {
 
     if (!res.ok) {
       console.error("[places] nearby failed", res.status);
+      if (serviceFault(res.status)) await noteFailure("google");
       return Response.json({ error: "places_error", results: [] }, { status: 200 });
     }
 
     const data = await res.json();
-    return Response.json({ results: (data.places ?? []).map(mapGooglePlace) });
+    return Response.json({ results: (data.places ?? []).map(mapGooglePlace).filter(Boolean) });
   } catch {
+    await noteFailure("google");
     return Response.json({ error: "fetch_failed", results: [] }, { status: 200 });
   }
 }

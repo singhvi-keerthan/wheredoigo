@@ -13,6 +13,7 @@ import type { Place } from "@/lib/types";
 import {
   applyRemotePhoto,
   applyRemotePlaces,
+  prepareAccountCopy,
   onLocalChange,
   onPersisted,
   setPhotoBlobUrl,
@@ -22,12 +23,22 @@ import {
 import { idbGetAllPhotos, idbPutPhoto } from "@/lib/photoStore";
 import { normalizePhrase } from "@/lib/phrase";
 import { accountSecret, normalizePhone } from "@/lib/account";
+import { canWriteLibrary, adoptLibraryAccount, storedAccount, writeLibrary, OWNER_KEY, LAST_OWNER_KEY } from "@/lib/libraryStorage";
+import {
+  acknowledgePhotoRemovals, clearPhotoRemovals, pendingPhotoRemovals, PHOTO_REMOVALS_PER_REQUEST,
+  validPhotoRemoval, type PhotoRemovalState,
+} from "@/lib/photoRemovals";
+import { SYNC_BODY_BYTES, SYNC_ROWS_PER_PUSH } from "./limits";
 
-const OWNER_KEY = "wheredoigokeerthan.sync.owner"; // sha256(phrase) — the capability token
-const CURSOR_KEY = "wheredoigokeerthan.sync.cursor"; // max updated_at pulled so far
+const CURSOR_KEY = "wheredoigokeerthan.sync.revision"; // server change order, independent of edit time
 // A recovery phrase's hash the server has not accepted yet. Until it does, the
 // phrase the person wrote down opens nothing, so every sync tries again first.
 const ALIAS_KEY = "wheredoigokeerthan.sync.pendingAlias";
+// Set by signing up, until the server has taken it: the only thing that may
+// reopen a login whose account was deleted.
+const CREATE_KEY = "wheredoigokeerthan.sync.create";
+const OLD_CURSOR_KEY = "wheredoigokeerthan.sync.cursor"; // date cursor of earlier versions
+// Whose places are still on this device after a disconnect.
 const DIRTY_KEY = "wheredoigokeerthan.sync.dirty"; // ids changed locally but not yet pushed
 // One full pull after the photo-handle merge shipped. Earlier clients advanced
 // CURSOR_KEY after discarding remote blobUrls, so an ordinary incremental pull
@@ -72,6 +83,7 @@ export interface SyncStatus {
   // Own photos on this device that are not in Blob yet. "Synced" covers the
   // records; until this is 0 a photo's only copy is still on this device.
   photosPending: number;
+  accountDeleted: boolean; // stopped because the account was deleted on another device
 }
 
 // ---- status (subscribable) -------------------------------------------------
@@ -83,6 +95,7 @@ let status: SyncStatus = {
   pending: 0,
   lost: 0,
   photosPending: 0,
+  accountDeleted: false,
 };
 const statusListeners = new Set<() => void>();
 function setStatus(patch: Partial<SyncStatus>) {
@@ -136,13 +149,21 @@ function loadDirty(): Set<string> {
     return new Set<string>();
   }
 }
-// The queue is what tells the next launch which edits never went up. On a full
-// localStorage this write failed silently: the edit survived, its queue entry
-// did not, and it never synced. A failed write is remembered and retried after
-// the next successful place save — the moment the store has just made room.
-let dirtyUnsaved = false;
-function saveDirty() {
-  dirtyUnsaved = !lsSet(DIRTY_KEY, JSON.stringify([...dirty]));
+// Keep local IDs pending until the place write has completed.
+const newDirty = new Set<string>();
+const unsavedDirty = new Set<string>();
+const ownsStorage = (key: string | null) => canWriteLibrary() && owner === key && lsGet(OWNER_KEY) === key;
+
+function refreshDirty(): Set<string> {
+  return (dirty = new Set([...loadDirty(), ...unsavedDirty, ...newDirty]));
+}
+
+function saveDirty(accepted: Set<string> = new Set()) {
+  if (!owner || !ownsStorage(owner)) return;
+  const queue = new Set([...loadDirty(), ...unsavedDirty]);
+  for (const id of accepted) queue.delete(id);
+  if (lsSet(DIRTY_KEY, JSON.stringify([...queue]))) unsavedDirty.clear();
+  refreshDirty();
 }
 
 // ---- hashing ---------------------------------------------------------------
@@ -192,8 +213,10 @@ interface ProbeReply {
 // guessing budget per attempt — which meant the users the legacy fallback
 // exists for could be locked out by their own recovery path.
 async function probeOwner(primary: string, alt?: string): Promise<ProbeReply> {
-  const qs = alt && alt !== primary ? `&alt=${encodeURIComponent(alt)}` : "";
-  const res = await fetchT(`/api/sync?probe=1${qs}`, { headers: { Authorization: `Bearer ${primary}` } });
+  // In a header, like the first one: web addresses end up in logs.
+  const res = await fetchT("/api/sync?probe=1", {
+    headers: { Authorization: `Bearer ${primary}`, ...(alt && alt !== primary ? { "X-Alt-Key": alt } : {}) },
+  });
   if (!res.ok) throw new Error(`probe failed (${res.status})`);
   return (await res.json()) as ProbeReply;
 }
@@ -230,14 +253,15 @@ export async function resolveOwner(phrase: string): Promise<PhraseProbe> {
 }
 
 // ---- push / pull -----------------------------------------------------------
-// Strip base64 bytes only from own photos already in Blob (blobUrl set). Google
-// photos keep their small remote URL; a not-yet-uploaded photo keeps its bytes
-// so it's never lost in transit.
 function stripPhotos(p: Place): Place {
-  if (!p.photos.length) return p;
   return {
     ...p,
-    photos: p.photos.map((ph) => (ph.source === "mine" && ph.blobUrl ? { ...ph, dataUrl: "" } : ph)),
+    photos: p.photos.map((ph) => {
+      if (ph.source !== "mine") return ph;
+      const photo = { ...ph, dataUrl: "" };
+      delete photo.blobPending;
+      return photo;
+    }),
   };
 }
 
@@ -248,101 +272,187 @@ function fetchT(input: string, init: RequestInit = {}, ms = 20000): Promise<Resp
   return fetch(input, { ...init, signal: ctrl.signal }).finally(() => clearTimeout(timer));
 }
 
-// Must match LIMITS.rowsPerPush on the server. A batch over it is refused with
-// a 413, and since `dirty` is only cleared on success, an oversized library
-// would retry the same rejected batch forever — permanently unsyncable, with a
-// red error and no way out. Chunking is what makes the server's cap a batch
-// size instead of a library ceiling.
-const PUSH_CHUNK = 500;
+class AccountDeleted extends Error {}
+// The server can't delete anything right now, so trying again won't help.
+export class DeleteUnavailable extends Error {}
+class PayloadTooLarge extends Error {}
+export class CopyDeclined extends Error {}
+export class RecoveryConflict extends Error {}
 
-async function postBatch(rows: unknown[], extra: { phone?: string | null; alias?: string | null } = {}): Promise<void> {
+type Connection = { phone?: string | null; alias?: string | null; create?: boolean; connect?: boolean };
+
+async function postBatch(key: string, body: string): Promise<Response> {
   const res = await fetchT("/api/sync", {
     method: "POST",
-    headers: { "Content-Type": "application/json", Authorization: `Bearer ${owner}` },
-    body: JSON.stringify({
-      places: rows,
-      ...(extra.phone ? { phone: extra.phone } : {}),
-      ...(extra.alias ? { alias: extra.alias } : {}),
-    }),
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
+    body,
   });
+  if (res.status === 410) throw new AccountDeleted();
+  if (res.status === 409) throw new RecoveryConflict();
+  if (res.status === 413) throw new PayloadTooLarge();
   if (!res.ok) throw new Error(`push failed (${res.status})`);
+  return res;
 }
 
-async function push(): Promise<void> {
-  if (!owner) return;
-  if (!dirty.size) {
-    // An empty queue cannot be holding anything lost. Without this the warning
-    // would be sticky: cleared by nothing, it would outlive the condition it
-    // describes and go on accusing the app of a loss that had been resolved.
-    if (status.lost) setStatus({ lost: 0 });
-    return;
-  }
-  const sending = new Set(dirty);
-  const local = snapshotForSync();
+function registration(info: Connection): string {
+  return JSON.stringify({ places: [], ...info });
+}
 
-  // Queued ids with no record behind them. Counted BEFORE the send, because
-  // afterwards they are indistinguishable from ids that simply haven't landed
-  // yet — and the difference matters: one is a request in flight, the other is
-  // a place that no longer exists anywhere. They stay in the queue rather than
-  // being quietly deleted, because the id is the last trace of what was lost.
+const encoder = new TextEncoder();
+
+async function push(): Promise<void> {
+  if (!owner || !ownsStorage(owner)) return;
+  const sendingOwner = owner;
+  const sending = refreshDirty();
+  const local = snapshotForSync();
+  for (const p of local) {
+    if (!p.deletedAt && p.photos.some((ph) => ph.blobPending)) sending.add(p.id);
+  }
   const known = new Set(local.map((p) => p.id));
   const lost = [...sending].filter((id) => !known.has(id));
   if (lost.length !== status.lost) setStatus({ lost: lost.length });
+  const places = local.filter((p) => sending.has(p.id))
+    .sort((a, b) => Number(!!b.deletedAt) - Number(!!a.deletedAt));
 
-  const rows = local
-    .filter((p) => sending.has(p.id))
-    .map((p) => ({
-      id: p.id,
-      data: stripPhotos(p),
-      updated_at: p.updatedAt ?? p.createdAt,
-      deleted_at: p.deletedAt ?? null,
-    }));
+  const phone = lsGet(ACCOUNT_KEY);
+  const end = phone ? `],"phone":${JSON.stringify(phone)}}` : "]}";
+  const start = '{"places":[';
+  const overhead = encoder.encode(start + end).length;
+  let bytes = overhead;
+  let batch: { place: Place; json: string }[] = [];
+  let oversized = false;
 
-  // Clear each slice as it lands, not all of them at the end: a failure halfway
-  // through a large first-run migration should keep the work already accepted
-  // rather than re-sending it on the next attempt.
-  for (let i = 0; i < rows.length; i += PUSH_CHUNK) {
-    const slice = rows.slice(i, i + PUSH_CHUNK);
-    await postBatch(slice, i === 0 ? { phone: lsGet(ACCOUNT_KEY) } : {});
-    slice.forEach((r) => dirty.delete(r.id));
-    saveDirty();
+  const send = async (rows: typeof batch): Promise<void> => {
+    if (!rows.length || !ownsStorage(sendingOwner)) return;
+    try {
+      await postBatch(sendingOwner, start + rows.map((row) => row.json).join(",") + end);
+    } catch (err) {
+      if (!(err instanceof PayloadTooLarge)) throw err;
+      if (rows.length === 1) {
+        oversized = true;
+        return;
+      }
+      const middle = Math.floor(rows.length / 2);
+      await send(rows.slice(0, middle));
+      await send(rows.slice(middle));
+      return;
+    }
+    await writeLibrary(() => {
+      if (!ownsStorage(sendingOwner)) return;
+      const current = new Map(snapshotForSync().map((p) => [p.id, p]));
+      const accepted = new Set<string>();
+      for (const { place, json } of rows) {
+        const latest = current.get(place.id);
+        if (latest && (latest === place || JSON.stringify(toRow(latest)) === json)) accepted.add(place.id);
+      }
+      saveDirty(accepted);
+    });
+  };
+
+  for (const place of places) {
+    const json = JSON.stringify(toRow(place));
+    const size = encoder.encode(json).length;
+    if (overhead + size > SYNC_BODY_BYTES) {
+      oversized = true;
+      continue;
+    }
+    if (batch.length === SYNC_ROWS_PER_PUSH || bytes + 1 + size > SYNC_BODY_BYTES) {
+      await send(batch);
+      batch = [];
+      bytes = overhead;
+    }
+    if (!ownsStorage(sendingOwner)) return;
+    bytes += size + Number(batch.length > 0);
+    batch.push({ place, json });
+  }
+  await send(batch);
+  if (oversized && ownsStorage(sendingOwner)) {
+    setStatus({ error: "A place is too large to sync." });
   }
 }
 
-// An empty push, which is how a device announces a library that has nothing in
-// it yet. Without this a brand-new account would not exist server-side until
-// its first place, and every sync until then would look like a wrong key.
-async function registerRemote(alias?: string | null): Promise<void> {
-  if (!owner) return;
-  if (alias) lsSet(ALIAS_KEY, alias);
-  else lsDel(ALIAS_KEY);
-  try {
-    await postBatch([], { phone: lsGet(ACCOUNT_KEY), alias });
-    lsDel(ALIAS_KEY);
-  } catch {
-    /* the next sync registers it — never block connecting on this */
-  }
+function toRow(p: Place) {
+  return { id: p.id, data: stripPhotos(p), updated_at: p.updatedAt ?? p.createdAt, deleted_at: p.deletedAt ?? null };
 }
 
-async function pull(full = false): Promise<void> {
-  if (!owner) return;
-  const cursor = full ? null : lsGet(CURSOR_KEY);
-  const res = await fetchT(cursor ? `/api/sync?since=${encodeURIComponent(cursor)}` : "/api/sync", {
+// How far this tab has read, as "<library>:<revision>". It belongs with the
+// places THIS tab holds in memory: tabs share storage, so taking the stored one
+// mid-session would skip changes that only another tab has seen. Read once at
+// startup, together with the places it describes.
+let position: string | null = null;
+function savePosition(key: string, revision: string): void {
+  if (!ownsStorage(key) || !/^\d+$/.test(revision)) return;
+  const stored = lsGet(CURSOR_KEY)?.split(":");
+  if (stored?.[0] === key && /^\d+$/.test(stored[1]) && BigInt(stored[1]) >= BigInt(revision)) return;
+  lsSet(CURSOR_KEY, `${key}:${revision}`);
+}
+
+async function pull(full = false): Promise<boolean> {
+  if (!owner || !ownsStorage(owner)) return false;
+  const pullingOwner = owner;
+  const cursor = !full && position?.startsWith(`${pullingOwner}:`) ? position.slice(pullingOwner.length + 1) : null;
+  const res = await fetchT(cursor ? `/api/sync?revision=${encodeURIComponent(cursor)}` : "/api/sync", {
     headers: { Authorization: `Bearer ${owner}` },
   });
+  if (res.status === 410) throw new AccountDeleted();
   if (!res.ok) throw new Error(`pull failed (${res.status})`);
-  const body = (await res.json()) as { places?: RemotePlaceRow[] };
+  const body = (await res.json()) as { places?: RemotePlaceRow[]; cursor?: string; photos?: PhotoRemovalState };
   const rows = body.places ?? [];
-  if (!rows.length) return;
+  const stillOurs = () => ownsStorage(pullingOwner);
+  if (!stillOurs()) return false;
   // Not past the cursor until the rows are written: a reload before then
   // would otherwise skip them on every later incremental pull.
-  await applyRemotePlaces(rows);
-  let max = cursor ?? "";
-  for (const r of rows) if (r.updated_at > max) max = r.updated_at;
-  if (max) lsSet(CURSOR_KEY, max);
+  if (rows.length || body.photos) await applyRemotePlaces(rows, body.photos);
+  if (stillOurs() && body.cursor !== undefined) {
+    position = `${pullingOwner}:${body.cursor}`;
+    const revision = body.cursor;
+    await writeLibrary(() => savePosition(pullingOwner, revision));
+  }
+  return body.photos?.cleanup === true;
 }
 
 // ---- photos (private Blob, proxied through /api/photo) --------------------
+
+const removingPhotos = new Set<string>();
+let photoRetry: ReturnType<typeof setTimeout> | undefined;
+
+function retryPhotoRemovals(key: string) {
+  clearTimeout(photoRetry);
+  photoRetry = setTimeout(() => {
+    if (ownsStorage(key)) void sync();
+  }, 60000);
+}
+
+async function syncPhotoRemovals(key: string, cleanup: boolean): Promise<void> {
+  if (removingPhotos.has(key) || !ownsStorage(key)) return;
+  const removals = pendingPhotoRemovals(localStorage, key).slice(0, PHOTO_REMOVALS_PER_REQUEST);
+  clearTimeout(photoRetry);
+  if (!removals.length && !cleanup) return;
+  removingPhotos.add(key);
+  try {
+    const res = await fetchT("/api/photo", {
+      method: "DELETE",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
+      body: JSON.stringify({ removals }),
+    });
+    if (!res.ok) {
+      if (ownsStorage(key)) retryPhotoRemovals(key);
+      return;
+    }
+    const { accepted } = await res.json();
+    if (Array.isArray(accepted)) {
+      await writeLibrary(() => {
+        if (!ownsStorage(key)) return;
+        acknowledgePhotoRemovals(localStorage, key, accepted.filter(validPhotoRemoval));
+        if (pendingPhotoRemovals(localStorage, key).length || cleanup) retryPhotoRemovals(key);
+      });
+    }
+  } catch {
+    if (ownsStorage(key)) retryPhotoRemovals(key);
+  } finally {
+    removingPhotos.delete(key);
+  }
+}
 
 function blobToDataUrl(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -356,34 +466,40 @@ function blobToDataUrl(blob: Blob): Promise<string> {
 // Upload own photos not yet in Blob; on success set blobUrl (which marks the
 // record dirty, so the same sync's push carries it). Also the migration path —
 // photos added before sync upload on the first connected run.
-async function uploadPhotos(): Promise<void> {
-  if (!owner) return;
+async function uploadPhotos(): Promise<boolean> {
+  if (!owner || !ownsStorage(owner)) return false;
+  const key = owner;
+  let uploaded = false;
   for (const p of snapshotForSync()) {
+    if (p.deletedAt) continue;
     for (const ph of p.photos) {
+      if (!ownsStorage(key)) return false;
       if (ph.source !== "mine" || ph.blobUrl || !ph.dataUrl?.startsWith("data:")) continue;
       try {
         const res = await fetchT("/api/photo", {
           method: "POST",
-          headers: { "Content-Type": "application/json", Authorization: `Bearer ${owner}` },
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
           body: JSON.stringify({ id: ph.id, dataUrl: ph.dataUrl }),
         }, 30000);
         if (!res.ok) continue;
         const { url } = (await res.json()) as { url?: string };
-        if (url) setPhotoBlobUrl(p.id, ph.id, url);
+        if (url && ownsStorage(key)) {
+          await setPhotoBlobUrl(p.id, ph.id, url);
+          uploaded = true;
+        }
       } catch {
         /* leave for the next sync */
       }
     }
   }
+  return uploaded;
 }
 
-// Own photos with bytes here and no Blob copy anywhere: the ones a cleared
-// browser or a lost phone would take with it.
 function unbackedPhotos(): number {
   let n = 0;
   for (const p of snapshotForSync()) {
     if (p.deletedAt) continue;
-    for (const ph of p.photos) if (ph.source === "mine" && !ph.blobUrl && ph.dataUrl?.startsWith("data:")) n++;
+    for (const ph of p.photos) if (ph.source === "mine" && (!ph.blobUrl || ph.blobPending)) n++;
   }
   return n;
 }
@@ -391,19 +507,23 @@ function unbackedPhotos(): number {
 // Fetch photos that synced in with a blobUrl but have no local bytes; cache to
 // IDB and hydrate for display.
 async function downloadPhotos(): Promise<void> {
-  if (!owner) return;
+  if (!owner || !ownsStorage(owner)) return;
+  const key = owner;
   const have = await idbGetAllPhotos().catch(() => new Map<string, string>());
   for (const p of snapshotForSync()) {
     for (const ph of p.photos) {
+      if (!ownsStorage(key)) return;
       if (!ph.blobUrl || ph.dataUrl || have.has(ph.id)) continue;
       try {
-        const res = await fetchT(`/api/photo?url=${encodeURIComponent(ph.blobUrl)}`, {
-          headers: { Authorization: `Bearer ${owner}` },
+        const res = await fetchT(`/api/photo?id=${encodeURIComponent(ph.id)}`, {
+          // An older photo's link has a key in it, so it is not put in the address.
+          headers: { Authorization: `Bearer ${key}`, "X-Photo-Url": ph.blobUrl },
         }, 30000);
         if (!res.ok) continue;
         const dataUrl = await blobToDataUrl(await res.blob());
-        await idbPutPhoto(ph.id, dataUrl);
-        applyRemotePhoto(ph.id, dataUrl);
+        if (!ownsStorage(key)) return;
+        await idbPutPhoto(ph.id, dataUrl, () => ownsStorage(key));
+        if (ownsStorage(key)) applyRemotePhoto(ph.id, dataUrl);
       } catch {
         /* leave for the next sync */
       }
@@ -416,7 +536,7 @@ async function downloadPhotos(): Promise<void> {
 let running = false;
 let queued = false;
 export async function sync(): Promise<void> {
-  if (!owner) return;
+  if (!owner || !ownsStorage(owner)) return;
   if (typeof navigator !== "undefined" && !navigator.onLine) {
     setStatus({ state: "offline", pending: dirty.size });
     return;
@@ -426,40 +546,52 @@ export async function sync(): Promise<void> {
     return;
   }
   running = true;
-  setStatus({ state: "syncing", error: null });
+  const syncing = owner;
+  setStatus({ state: "syncing", error: null, photosPending: unbackedPhotos() });
   try {
     const alias = lsGet(ALIAS_KEY);
-    if (alias) {
-      await postBatch([], { phone: lsGet(ACCOUNT_KEY), alias });
-      lsDel(ALIAS_KEY);
+    if (alias || lsGet(CREATE_KEY)) {
+      const response = await postBatch(syncing, registration({
+        phone: lsGet(ACCOUNT_KEY), alias, create: Boolean(lsGet(CREATE_KEY)), connect: true,
+      }));
+      if (alias && !(await response.json()).recoveryConfirmed) throw new Error("Recovery phrase not confirmed");
+      await writeLibrary(() => {
+        if (!ownsStorage(syncing)) return;
+        lsDel(ALIAS_KEY);
+        lsDel(CREATE_KEY);
+      });
+      if (!ownsStorage(syncing)) return;
     }
     // Repair first, before a stale dirty record can push its photo array back
     // over the server's Blob handles. The marker lands only after the complete
     // snapshot was applied; a failed request retries on the next sync.
     if (lsGet(PHOTO_HANDLES_V2_KEY) !== "1") {
       await pull(true);
-      lsSet(PHOTO_HANDLES_V2_KEY, "1");
+      await writeLibrary(() => {
+        if (ownsStorage(syncing)) lsSet(PHOTO_HANDLES_V2_KEY, "1");
+      });
+      if (!ownsStorage(syncing)) return;
     }
-    // Records first — fast, and the priority. Status flips to "Synced" here so a
-    // large first-run photo migration can't keep the UI stuck on "Syncing…".
     await push();
-    await pull();
-    setStatus({ state: "idle", lastSyncedAt: new Date().toISOString(), error: null, pending: dirty.size });
-    // Photos after, best-effort: a slow or failed photo never blocks records or
-    // the status; failures just retry on the next sync.
-    try {
-      setStatus({ photosPending: unbackedPhotos() });
-      await uploadPhotos();
-      // Straight after uploads: a slow download must not hold back the news
-      // that a photo still has no copy off this device.
-      setStatus({ photosPending: unbackedPhotos() });
-      await downloadPhotos();
-    } catch {
-      /* retry next sync */
+    if (!ownsStorage(syncing)) return;
+    const cleanup = await pull();
+    if (!ownsStorage(syncing)) return;
+    void syncPhotoRemovals(syncing, cleanup);
+    setStatus({ state: status.error ? "error" : "idle", lastSyncedAt: new Date().toISOString(), pending: dirty.size });
+    if (await uploadPhotos()) {
+      if (!ownsStorage(syncing)) return;
+      await push();
+      if (!ownsStorage(syncing)) return;
+      await pull();
     }
-    setStatus({ photosPending: unbackedPhotos() });
+    if (!ownsStorage(syncing)) return;
+    setStatus({ pending: dirty.size, photosPending: unbackedPhotos() });
+    await downloadPhotos();
   } catch (e) {
-    setStatus({ state: "error", error: e instanceof Error ? e.message : "sync failed", pending: dirty.size });
+    if (!ownsStorage(syncing)) return;
+    if (e instanceof AccountDeleted) {
+      await leaveDeletedAccount(true);
+    } else setStatus({ state: "error", error: e instanceof Error ? e.message : "sync failed", pending: dirty.size, photosPending: unbackedPhotos() });
   } finally {
     running = false;
     if (queued) {
@@ -483,19 +615,26 @@ let started = false;
 export function startSync(): void {
   if (started || typeof window === "undefined") return;
   started = true;
+  if (!canWriteLibrary()) return;
   owner = lsGet(OWNER_KEY);
+  position = lsGet(CURSOR_KEY);
   dirty = loadDirty();
-  setStatus({ connected: !!owner, pending: dirty.size, state: owner ? "idle" : "disabled" });
+  setStatus({
+    connected: !!owner, pending: dirty.size, state: owner ? "idle" : "disabled",
+    photosPending: owner ? unbackedPhotos() : 0,
+  });
 
   onPersisted(() => {
-    if (dirtyUnsaved) saveDirty();
+    if (!owner || !ownsStorage(owner)) return;
+    newDirty.forEach((id) => unsavedDirty.add(id));
+    newDirty.clear();
+    saveDirty();
   });
 
   onLocalChange((ids) => {
-    if (!owner) return;
-    ids.forEach((id) => dirty.add(id));
-    saveDirty();
-    setStatus({ pending: dirty.size });
+    if (!owner || !ownsStorage(owner)) return;
+    ids.forEach((id) => newDirty.add(id));
+    setStatus({ pending: refreshDirty().size, photosPending: unbackedPhotos() });
     scheduleSync();
   });
 
@@ -503,51 +642,78 @@ export function startSync(): void {
     if (document.visibilityState === "visible") void sync();
   });
   window.addEventListener("online", () => void sync());
+  window.addEventListener("storage", () => {
+    if (!canWriteLibrary()) setStatus({ state: "error", error: "Account changed. Reload this tab." });
+  });
 
   if (owner) void sync();
 }
 
-// Connect this device to an owner key already resolved by resolveOwner(): mark
-// all local records for push (first-run migration), reset the pull cursor so we
-// fetch the full remote library, then merge.
-//
-// Takes the resolved key rather than the phrase on purpose. The old connect()
-// hashed whatever it was handed and reported success either way, so a typo
-// selected an empty namespace, showed a green "Synced", and pushed the whole
-// local library into it — into a stranger's library, if the typo collided with
-// their phrase. Resolving and CONFIRMING is now the caller's job (see
-// SyncSection), and this function can no longer be reached without it.
+// Connecting uploads everything on this device, so places that belong to a
+// different account must not go up without the person saying so.
+export function okToMerge(ownerKey: string): boolean {
+  if (!canWriteLibrary()) return false;
+  const from = lsGet(OWNER_KEY) ?? lsGet(LAST_OWNER_KEY);
+  if (!from || from === ownerKey) return true;
+  const n = snapshotForSync().filter((p) => !p.deletedAt).length;
+  return !n || window.confirm(
+    `This device still has ${n} ${n === 1 ? "place" : "places"} from another account. Copy ${n === 1 ? "it" : "them"} into this account?`
+  );
+}
+
+// Confirm the selected library before changing the local account or releasing a waiting action.
 export async function connectAs(
   ownerKey: string,
-  id: { phrase?: string; phone?: string; legacy?: boolean; recovery?: string }
+  id: { phrase?: string; phone?: string; legacy?: boolean; recovery?: string; create?: boolean }
 ): Promise<void> {
-  owner = ownerKey;
-  lsSet(OWNER_KEY, ownerKey);
-  // Exactly one of these. A generated phrase is kept because nobody can be
-  // expected to remember it; an account keeps only the phone, because the
-  // password is the person's own and storing it would be storing a password.
-  //
-  // A LEGACY phrase is stored exactly as typed, not normalised. Its owner key
-  // is sha256 of the raw string, so the normalised form hashes to something
-  // else — showing that on "Show phrase for another device" would hand the next
-  // device a phrase that opens nothing, and the "use it anyway" escape would
-  // fork an empty library beside the real one. The precise bug this flow
-  // exists to prevent.
-  if (id.phrase) lsSet(PHRASE_KEY, id.legacy ? id.phrase.trim() : normalizePhrase(id.phrase));
-  if (id.phone) lsSet(ACCOUNT_KEY, normalizePhone(id.phone));
-  // An account's recovery phrase: a SECOND key registered against this same
-  // owner, so forgetting the password is survivable. Kept locally too, because
-  // it was generated here and nobody can be expected to have memorised it.
-  if (id.recovery) lsSet(PHRASE_KEY, normalizePhrase(id.recovery));
-  siteOwner = null; // a different key may be a different person — re-ask
-  dirty = new Set(snapshotForSync().map((p) => p.id));
-  saveDirty();
-  lsDel(CURSOR_KEY);
-  lsDel(PHOTO_HANDLES_V2_KEY);
-  setStatus({ connected: true, state: "idle", pending: dirty.size, error: null });
-  // Exist server-side even with nothing to push yet, and register the recovery
-  // phrase in the same call that creates the library.
-  await registerRemote(id.recovery ? await hashPhrase(id.recovery) : null);
+  if (!canWriteLibrary()) throw new Error("Account changed. Reload to sign in.");
+  const account = storedAccount();
+  const from = lsGet(OWNER_KEY) ?? lsGet(LAST_OWNER_KEY);
+  const switching = Boolean(from && from !== ownerKey);
+  const approved = new Set(switching ? snapshotForSync().filter((p) => !p.deletedAt).map((p) => p.id) : []);
+  if (approved.size && !okToMerge(ownerKey)) throw new CopyDeclined();
+  const phone = id.phone ? normalizePhone(id.phone) : null;
+  const alias = id.recovery ? await hashPhrase(id.recovery) : null;
+  if (account !== storedAccount()) throw new Error("Account changed. Reload to sign in.");
+  const response = await postBatch(ownerKey, registration({
+    phone, alias, create: id.create === true, connect: true,
+  }));
+  const confirmed = await response.json() as { connected?: boolean; recoveryConfirmed?: boolean };
+  if (confirmed.connected !== true || (alias && confirmed.recoveryConfirmed !== true)) {
+    throw new Error("Sign-in not confirmed");
+  }
+  await writeLibrary(() => {
+    if (account !== storedAccount()) throw new Error("Account changed. Reload to sign in.");
+    if (switching && snapshotForSync().some((p) => !p.deletedAt && !approved.has(p.id)) && !okToMerge(ownerKey)) {
+      throw new CopyDeclined();
+    }
+
+    prepareAccountCopy(switching, switching || id.create === true);
+    if (!lsSet(OWNER_KEY, ownerKey)) throw new Error("Couldn’t save sign-in on this device");
+    owner = ownerKey;
+    lsDel(LAST_OWNER_KEY);
+    adoptLibraryAccount();
+    lsDel(CREATE_KEY);
+    lsDel(ALIAS_KEY);
+    if (phone) lsSet(ACCOUNT_KEY, phone);
+    else lsDel(ACCOUNT_KEY);
+    if (id.recovery) lsSet(PHRASE_KEY, normalizePhrase(id.recovery));
+    else if (id.phrase) lsSet(PHRASE_KEY, id.legacy ? id.phrase.trim() : normalizePhrase(id.phrase));
+    else if (switching) lsDel(PHRASE_KEY);
+    siteOwner = null;
+    if (switching) {
+      newDirty.clear();
+      unsavedDirty.clear();
+      lsDel(DIRTY_KEY);
+      lsDel(CURSOR_KEY);
+    }
+    for (const p of snapshotForSync()) unsavedDirty.add(p.id);
+    saveDirty();
+    position = null;
+    lsDel(OLD_CURSOR_KEY);
+    lsDel(PHOTO_HANDLES_V2_KEY);
+    setStatus({ connected: true, state: "idle", pending: dirty.size, error: null, accountDeleted: false });
+  });
   await sync();
 }
 
@@ -582,8 +748,12 @@ function resolveSiteOwner(): Promise<void> {
     return Promise.resolve();
   }
   siteOwnerInFlight = fetchT("/api/me", { headers: { Authorization: `Bearer ${key}` } })
-    .then((r) => (r.ok ? r.json() : { owner: false }))
+    .then((r) => {
+      if (r.status === 429) throw new Error("busy"); // not an answer: ask again later
+      return r.ok ? r.json() : { owner: false };
+    })
     .then((body: { owner?: boolean }) => {
+      if (ownerToken() !== key) return;
       siteOwner = Boolean(body.owner);
       siteOwnerListeners.forEach((l) => l());
     })
@@ -598,13 +768,13 @@ function resolveSiteOwner(): Promise<void> {
 
 // The phrase for this device, for showing the user when they set up another one.
 export function savedPhrase(): string | null {
-  return lsGet(PHRASE_KEY);
+  return canWriteLibrary() && !lsGet(ALIAS_KEY) ? lsGet(PHRASE_KEY) : null;
 }
 
 // The phone number this device is signed in as, or null when it was connected
 // with a recovery phrase instead.
 export function savedPhone(): string | null {
-  return lsGet(ACCOUNT_KEY);
+  return canWriteLibrary() ? lsGet(ACCOUNT_KEY) : null;
 }
 
 // The owner key this device is connected as, or null. Read by lib/swiggyClient
@@ -614,7 +784,7 @@ export function savedPhone(): string | null {
 // by startSync(), and a caller that runs before the boot component mounts would
 // otherwise read null and be told it is not the owner.
 export function ownerToken(): string | null {
-  return owner ?? lsGet(OWNER_KEY);
+  return canWriteLibrary() ? (owner ?? lsGet(OWNER_KEY)) : null;
 }
 
 // The same key as a request header, for the routes that count calls: the site
@@ -660,16 +830,76 @@ export async function serverSummary(): Promise<ServerSummary | null> {
 }
 
 // Stop syncing on this device. Local data is untouched; server data remains.
-export function disconnect(): void {
-  owner = null;
-  dirty = new Set();
-  lsDel(OWNER_KEY);
-  lsDel(CURSOR_KEY);
-  lsDel(DIRTY_KEY);
-  lsDel(PHOTO_HANDLES_V2_KEY);
-  lsDel(PHRASE_KEY);
-  lsDel(ACCOUNT_KEY);
-  lsDel(ALIAS_KEY);
-  siteOwner = null;
-  setStatus({ connected: false, state: "disabled", pending: 0, lost: 0, photosPending: 0, error: null, lastSyncedAt: null });
+export function disconnect(): boolean | Promise<boolean> {
+  return writeLibrary(() => {
+    if (!canWriteLibrary()) return false;
+    const key = lsGet(OWNER_KEY);
+    if (key && !lsSet(LAST_OWNER_KEY, key)) return false;
+    owner = null;
+    dirty = new Set();
+    newDirty.clear();
+    unsavedDirty.clear();
+    lsDel(OWNER_KEY);
+    adoptLibraryAccount();
+    lsDel(CURSOR_KEY);
+    lsDel(OLD_CURSOR_KEY);
+    lsDel(DIRTY_KEY);
+    lsDel(PHOTO_HANDLES_V2_KEY);
+    lsDel(PHRASE_KEY);
+    lsDel(ACCOUNT_KEY);
+    lsDel(ALIAS_KEY);
+    lsDel(CREATE_KEY);
+    siteOwner = null;
+    setStatus({ connected: false, state: "disabled", pending: 0, lost: 0, photosPending: 0, error: null, lastSyncedAt: null });
+    return true;
+  });
+}
+
+// ---- deleting the account --------------------------------------------------
+
+// The server copy is gone. Places and photos on this device stay, as they do on
+// disconnect.
+async function leaveDeletedAccount(elsewhere: boolean): Promise<void> {
+  const key = ownerToken();
+  if (key) {
+    try {
+      await writeLibrary(() => {
+        if (ownsStorage(key)) clearPhotoRemovals(localStorage, key);
+      });
+    } catch { /* sign-out can still proceed */ }
+  }
+  if (await disconnect()) setStatus({ accountDeleted: elsewhere });
+  else if (canWriteLibrary()) setStatus({ accountDeleted: elsewhere, state: "error", error: "Couldn’t save sign-out." });
+}
+
+// Own photos this device has no copy of: deleting the account would lose them.
+async function photosOnlyOnServer(): Promise<number> {
+  const have = await idbGetAllPhotos();
+  return snapshotForSync()
+    .filter((p) => !p.deletedAt)
+    .reduce((n, p) => n + p.photos.filter((ph) => ph.blobUrl && !ph.dataUrl && !have.has(ph.id)).length, 0);
+}
+
+// Delete this account and everything the server holds for it. Fetches the
+// latest places and photos first, so what stays on this device is complete;
+// if some photos will not come down it deletes nothing and says how many,
+// unless told to go ahead without them.
+export async function deleteAccount(withoutPhotos = false): Promise<{ deleted: boolean; missing: number }> {
+  const key = ownerToken();
+  if (!key) throw new Error("not signed in");
+  try {
+    await pull();
+    await downloadPhotos();
+    const missing = await photosOnlyOnServer();
+    if (!ownsStorage(key)) throw new Error("Account changed");
+    if (missing && !withoutPhotos) return { deleted: false, missing };
+    const res = await fetchT("/api/account", { method: "DELETE", headers: { Authorization: `Bearer ${key}` } }, 60000);
+    // 404: the server never had this account, so there is nothing left to do.
+    if (res.status === 503) throw new DeleteUnavailable();
+    if (!res.ok && res.status !== 404) throw new Error(`delete failed (${res.status})`);
+  } catch (e) {
+    if (!(e instanceof AccountDeleted)) throw e;
+  }
+  if (ownerToken() === key) await leaveDeletedAccount(false);
+  return { deleted: true, missing: 0 };
 }

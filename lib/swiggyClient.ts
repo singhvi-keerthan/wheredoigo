@@ -1,14 +1,13 @@
 "use client";
 
-import type { SwiggyRestaurant, SwiggySlot, SwiggyBooking, UserCoords } from "./swiggy";
+import type { SwiggyRestaurant, UserCoords } from "./swiggy";
 import { ownerToken } from "./sync/client";
 
-export type { SwiggyRestaurant, SwiggySlot, SwiggyBooking, UserCoords };
+export type { SwiggyRestaurant, UserCoords };
 
-// Swiggy tools all take the user's coordinates, and the same pair has to travel
-// search → slots → book unchanged. Bengaluru's city centre is the fallback when
+// Swiggy's tools all take the user's coordinates. Bengaluru's city centre is the fallback when
 // the browser won't give up a position.
-// Swiggy Dineout is a restaurant-booking API scoped to a city, so unlike the
+// Swiggy Dineout is scoped to a city, so unlike the
 // rest of the app this one really does need a concrete fallback.
 export const FALLBACK_COORDS: UserCoords = { lat: 12.972, lng: 77.61 };
 
@@ -51,7 +50,7 @@ const squash = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
 // requirement and not a tie-break: "Cafe Coffee Day" in Indiranagar must not
 // bank Whitefield's id. Two candidates left is ambiguity, and ambiguity is
 // "not found": a wrong branch opened as "your place on Swiggy" is worse than
-// none — you'd book the wrong table. One metered call, made only on a tap.
+// none — you'd open the wrong place. One metered call, made only on a tap.
 export function pickSwiggyMatch(
   place: { name: string; area?: string },
   results: SwiggyRestaurant[]
@@ -98,12 +97,12 @@ export function offersBesidesDeal(offers: string[], deal: string | null): string
 // The access token lasts 5 days and nothing in the request path renews it —
 // renewal is startSwiggyRenew below (phone + OTP, from any device) — so
 // "reconnect" is a normal state the UI has to be able to say out loud.
-// `owner_only` is not a failure to retry — it is the honest answer that Swiggy
-// runs on Keerthan's single consent and this device is not his. See
-// lib/swiggy-gate.ts for why.
+// `owner_only` is not a failure to retry: this device isn't signed in to an
+// account, or asked for something only the owner can do (lib/swiggy-gate.ts).
 // `swiggy_busy` is a 429: Swiggy, or the app's own per-minute meter, said stop.
 // Also not a failure to retry — retrying is what makes it worse.
 export type SwiggyError =
+  | "bad_request"
   | "swiggy_reauth"
   | "swiggy_unavailable"
   | "fetch_failed"
@@ -120,8 +119,12 @@ export function swiggyBusyFor(): number {
   return Math.max(0, Math.ceil((busyUntil - Date.now()) / 1000));
 }
 
-async function post<T>(path: string, body: unknown): Promise<{ data: T | null; error?: SwiggyError }> {
-  if (swiggyBusyFor() > 0) return { data: null, error: "swiggy_busy" };
+// Longer than the slowest real search, short enough that a dead connection still
+// reaches "Try again".
+const DEADLINE_MS = 25_000;
+
+async function post<T>(path: string, body: unknown, always = false): Promise<{ data: T | null; error?: SwiggyError }> {
+  if (!always && swiggyBusyFor() > 0) return { data: null, error: "swiggy_busy" };
   try {
     // The owner key proves which library is asking. The route compares it
     // against PUBLIC_OWNER_HASH server-side; an unconnected device sends
@@ -134,6 +137,7 @@ async function post<T>(path: string, body: unknown): Promise<{ data: T | null; e
         ...(own ? { Authorization: `Bearer ${own}` } : {}),
       },
       body: JSON.stringify(body),
+      signal: AbortSignal.timeout(DEADLINE_MS),
     });
     const data = await res.json();
     if (res.status === 429) {
@@ -154,7 +158,7 @@ async function post<T>(path: string, body: unknown): Promise<{ data: T | null; e
 // rest server-side. Owner-gated like every Swiggy route — any other device
 // gets owner_only, which is correct: the consent being renewed is Keerthan's.
 export async function startSwiggyRenew(): Promise<{ url: string | null; error?: SwiggyError }> {
-  const { data, error } = await post<{ consentUrl?: string }>("/api/swiggy/renew", {});
+  const { data, error } = await post<{ consentUrl?: string }>("/api/swiggy/renew", {}, true); // a busy deck doesn't block it
   return { url: data?.consentUrl ?? null, error };
 }
 
@@ -197,17 +201,6 @@ export async function searchDineout(query: {
   };
 }
 
-export async function getSlots(
-  restaurantId: string,
-  opts: { lat?: number; lng?: number; date?: string; guestCount?: number } = {}
-): Promise<{ results: SwiggySlot[]; error?: SwiggyError }> {
-  const { data, error } = await post<{ results?: SwiggySlot[] }>("/api/swiggy/slots", {
-    restaurantId,
-    ...opts,
-  });
-  return { results: data?.results ?? [], error };
-}
-
 export async function getDineoutDetails(
   restaurant: SwiggyRestaurant,
   opts: { lat?: number; lng?: number } = {}
@@ -217,21 +210,4 @@ export async function getDineoutDetails(
     ...opts,
   });
   return { restaurant: data?.restaurant ?? null, error };
-}
-
-export async function bookTable(
-  restaurantId: string,
-  slot: SwiggySlot,
-  guestCount: number,
-  coords: UserCoords
-): Promise<{ booking: SwiggyBooking | null; error?: SwiggyError }> {
-  const { data, error } = await post<SwiggyBooking>("/api/swiggy/book", {
-    restaurantId,
-    slot: { slotId: slot.slotId, itemId: slot.itemId, reservationTime: slot.reservationTime },
-    guestCount,
-    lat: coords.lat,
-    lng: coords.lng,
-  });
-  if (error) return { booking: null, error };
-  return { booking: data };
 }

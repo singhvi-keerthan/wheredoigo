@@ -14,12 +14,14 @@ import {
   Clapperboard,
 } from "lucide-react";
 import { addPlace, findDuplicate, getPlace, updatePlace } from "@/lib/store";
-import { parseLocation, isUrl } from "@/lib/capture";
-import { searchPlaces, nearbyPlaces, resolveMapsLink, enrichPlaceFromGoogle, type GooglePlace } from "@/lib/places";
+import { parseMapPosition, isUrl, mapLinkPlaceId } from "@/lib/capture";
+import {
+  searchPlaces, nearbyPlaces, resolveMapsLink, getBasicPlace, loadGoogleDetails, newSession, pickSuggestion, suggestPlaces,
+  type GooglePlace, type PlaceSuggestion,
+} from "@/lib/places";
 import { tagsFromGoogleTypes } from "@/lib/googleTags";
-import { priceSigns } from "@/lib/format";
 import { TAG_OPTIONS, type CaptureSource, type Tag } from "@/lib/types";
-import { searchBias, noteGpsFix, noteGeoGranted } from "@/lib/bias";
+import { searchBias, noteGpsFix, noteGeoGranted, noteGeoStatus } from "@/lib/bias";
 import { glyphFor } from "./PlaceGlyph";
 import Pin from "./Pin";
 import { useSheetDrag } from "./useSheetDrag";
@@ -44,7 +46,9 @@ type Pending = {
   backTo: Mode;
   baseTags: Tag[];
   seedTypes: string[]; // Google's guess at the type, pre-selected but editable
-  commit: (notes: string, reelUrl: string | undefined, types: string[]) => string;
+  pin?: { lat: number; lng: number };
+  googlePick?: { id: string; partial: boolean };
+  commit: (notes: string, reelUrl: string | undefined, types: string[], name: string) => string;
 };
 
 const TITLES: Record<Mode, string> = {
@@ -77,20 +81,46 @@ export default function AddPlaceSheet({
 }) {
   const [mode, setMode] = useState<Mode>("search");
   const [q, setQ] = useState(initialQuery ?? "");
-  const [gResults, setGResults] = useState<GooglePlace[]>([]);
-  const [gLoading, setGLoading] = useState(false);
+  const [search, setSearch] = useState<{ query: string; session: string; results: PlaceSuggestion[]; error?: string } | null>(null);
+  const session = useRef("");
+  const pickInFlight = useRef<object | null>(null);
+  const [picking, setPicking] = useState<string | null>(null); // the suggestion being opened
+  const [pickFailed, setPickFailed] = useState(false);
+  const cancelPick = () => {
+    pickInFlight.current = null;
+    setPicking(null);
+    setPickFailed(false);
+  };
+  const close = () => { cancelPick(); onClose(); };
+  const [retry, setRetry] = useState(0);
+  const [pinName, setPinName] = useState("");
+  const [manualPin, setManualPin] = useState(false);
+  const [dupe, setDupe] = useState<{ id: string; name: string } | null>(null);
   // Keyed by the exact URL it resolved, so a changed input never shows stale
   // results and the effect body never sets state synchronously.
   const [resolved, setResolved] = useState<{
     q: string;
+    approximate: boolean;
+    name: string | null;
     results: GooglePlace[];
     coords: { lat: number; lng: number } | null;
   } | null>(null);
-  const [resolving, setResolving] = useState(false);
   const [nearby, setNearby] = useState<{ lat: number; lng: number; results: GooglePlace[]; accuracy?: number } | null>(null);
   const [locating, setLocating] = useState(false);
   const [geoError, setGeoError] = useState<string | null>(null);
   const [pending, setPending] = useState<Pending | null>(null);
+  const [pickedRating, setPickedRating] = useState<{ id: string; rating: number | null; limited: boolean } | null>(null);
+  const googlePick = pending?.googlePick;
+  useEffect(() => {
+    if (!open || mode !== "confirm" || !googlePick || googlePick.partial) return;
+    let current = true;
+    void loadGoogleDetails(googlePick.id).then(({ details, limited }) => {
+      if (current) setPickedRating({ id: googlePick.id, rating: details?.googleRating ?? null, limited });
+    });
+    return () => { current = false; };
+  }, [open, mode, googlePick]);
+  const rating = pickedRating?.id === googlePick?.id ? pickedRating?.rating : null;
+  const detailsLimited = googlePick?.partial || (pickedRating?.id === googlePick?.id && pickedRating?.limited);
 
   // Escape mirrors the Back button rather than closing outright: this sheet is
   // a couple of screens deep (search/nearby → confirm) and a blunt dismiss
@@ -100,7 +130,7 @@ export default function AddPlaceSheet({
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
-      if (mode === "search") onClose();
+      if (mode === "search") { pickInFlight.current = null; onClose(); }
       else setMode(mode === "confirm" && pending ? pending.backTo : "search");
     };
     window.addEventListener("keydown", onKey);
@@ -113,7 +143,8 @@ export default function AddPlaceSheet({
   // not only somewhere to eat, and Google is silent on plenty of them.
   const [types, setTypes] = useState<string[]>([]);
   const inputRef = useRef<HTMLInputElement>(null);
-  const { sheetRef, handleProps } = useSheetDrag(onClose);
+  useEffect(() => () => { pickInFlight.current = null; }, [open]);
+  const { sheetRef, handleProps } = useSheetDrag(close);
 
   // Focus the field whenever the search screen is showing (mounted fresh each
   // open, so state starts there — no reset effect needed).
@@ -125,10 +156,14 @@ export default function AddPlaceSheet({
   // straight away, anything else is a name to search.
   const query = q.trim();
   const urlMode = isUrl(query);
-  const localCoords = query ? parseLocation(query) : null;
-  const showResults = mode === "search" && !urlMode && !localCoords && query.length >= 2;
+  const localCoords = query ? parseMapPosition(query) : null;
+  const showResults = open && mode === "search" && !urlMode && !localCoords && query.length >= 2;
 
-  // Live Google text search (debounced), biased to where you are. Only "new"
+  const currentSearch = search?.query === query ? search : null;
+  const gResults = currentSearch?.results ?? [];
+  const gLoading = showResults && !currentSearch;
+
+  // Google's suggestions (debounced), biased to where you are. Only "new"
   // places here — no local list, so the + never re-surfaces what you've logged.
   // All state writes happen inside the deferred callback; the render gates on
   // `showResults` so stale results never show once the query drops below 2.
@@ -138,56 +173,50 @@ export default function AddPlaceSheet({
     let active = true;
     const t = setTimeout(async () => {
       if (!active) return;
-      setGLoading(true);
-      const { results } = await searchPlaces(query, searchBias(), ctrl.signal);
-      if (active && !ctrl.signal.aborted) {
-        setGResults(results);
-        setGLoading(false);
+      const token = session.current ||= newSession();
+      const { results, error } = await suggestPlaces(query, token, { center: searchBias(), signal: ctrl.signal });
+      if (active && !ctrl.signal.aborted && session.current === token) {
+        setSearch({ query, session: token, results, error });
       }
     }, 350);
     return () => {
       active = false;
       ctrl.abort();
       clearTimeout(t);
-      // A search cut short (the text changed, or became a link) must not
-      // leave its spinner behind.
-      setGLoading(false);
     };
-  }, [query, showResults]);
+  }, [query, showResults, retry]);
 
-  // Pasted URL → expand server-side (handles maps.app.goo.gl), then text-search
-  // the extracted name so the pin lands on a real place, not viewport coords.
+  // Pasted URL → expand server-side. Try its place id before searching by name.
   // All state writes are deferred into the timeout (React 19 lint) and keyed to
   // the query, so stale resolutions never leak onto a changed input.
   useEffect(() => {
-    if (mode !== "search" || !urlMode) return;
+    if (!open || mode !== "search" || !urlMode) return;
     let active = true;
     const t = setTimeout(async () => {
       if (!active) return;
-      setResolving(true);
       const r = await resolveMapsLink(query);
       if (!active) return;
       const coords = r.lat != null && r.lng != null ? { lat: r.lat, lng: r.lng } : null;
-      let results: GooglePlace[] = [];
-      if (r.name) {
+      const exact = r.placeId ? (await getBasicPlace(r.placeId, AbortSignal.timeout(12000))).place : null;
+      if (!active) return;
+      let results: GooglePlace[] = exact ? [exact] : [];
+      if (!exact && r.name) {
         // The link's own coordinates beat everything when it carried any.
         ({ results } = await searchPlaces(r.name, coords ?? searchBias()));
         if (!active) return;
       }
-      setResolved({ q: query, results, coords });
-      setResolving(false);
+      setResolved({ q: query, results, coords, approximate: !!r.approximate, name: r.name });
     }, 500);
     return () => {
       active = false;
       clearTimeout(t);
-      setResolving(false);
     };
-  }, [mode, urlMode, query]);
+  }, [open, mode, urlMode, query]);
 
-  const linkResults = urlMode && resolved && resolved.q === query ? resolved.results : [];
-  const linkCoords = urlMode && resolved && resolved.q === query ? resolved.coords : null;
-  const resolveFailed =
-    urlMode && !!resolved && resolved.q === query && resolved.results.length === 0 && !resolved.coords;
+  const link = urlMode && resolved?.q === query ? resolved : null;
+  const resolving = urlMode && !link;
+  const linkResults = link?.results ?? [];
+  const resolveFailed = !!link && !linkResults.length && !link.coords;
 
   if (!open) return null;
 
@@ -199,11 +228,11 @@ export default function AddPlaceSheet({
   // A shared reel that turns out to be about a place already on your map goes
   // onto that place — unless it already has a reel, which is never replaced
   // silently (the old link was saved on purpose).
-  const finishDuplicate = (id: string) => {
-    if (!initialReel) return finish(id, { duplicate: true });
+  const finishDuplicate = (id: string, beenAlready = false) => {
+    if (!initialReel) return finish(id, { duplicate: true, beenAlready });
     const existing = getPlace(id)?.reelUrl;
     if (!existing) updatePlace(id, { reelUrl: initialReel });
-    finish(id, { duplicate: true, reel: existing ? "kept" : "added" });
+    finish(id, { duplicate: true, beenAlready, reel: existing ? "kept" : "added" });
   };
 
   // Move to the confirm screen (type + optional note), unless it's already saved.
@@ -213,43 +242,47 @@ export default function AddPlaceSheet({
     backTo: Mode,
     baseTags: Tag[],
     seedTypes: string[],
-    commit: (notes: string, reelUrl: string | undefined, chosen: string[]) => string
+    commit: (notes: string, reelUrl: string | undefined, chosen: string[], name: string) => string,
+    pin?: { lat: number; lng: number },
+    googlePick?: Pending["googlePick"]
   ) => {
+    cancelPick();
+    setManualPin(false);
+    setDupe(null);
+    setPinName(name);
     setNote("");
     // A shared reel is the reason this sheet opened; it survives picking a place.
     setReel(initialReel ?? "");
     setTypes(seedTypes);
-    setPending({ name, sub, backTo, baseTags, seedTypes, commit });
+    setPickedRating(null);
+    setPending({ name, sub, backTo, baseTags, seedTypes, commit, pin, googlePick });
     setMode("confirm");
   };
 
-  const addAt = (lat: number, lng: number, name: string, source: CaptureSource, backTo: Mode) => {
-    const dup = findDuplicate({ name, lat, lng });
-    if (dup) return finishDuplicate(dup.id);
-    toConfirm(name, undefined, backTo, [], [], (notes, reelUrl, chosen) =>
+  const addAt = (lat: number, lng: number, name: string, source: CaptureSource, backTo: Mode, approximate = false) => {
+    toConfirm(name, undefined, backTo, [], [], (notes, reelUrl, chosen, enteredName) =>
       addPlace({
         googlePlaceId: null,
-        name,
+        name: enteredName || name,
+        approxLocation: approximate,
         address: "",
         lat,
         lng,
         status: "watchlist",
         myRating: null,
-        googleRating: null,
         myBudgetPerPerson: null,
-        googlePriceLevel: null,
         notes,
         reelUrl,
         tags: chosen.map((value) => ({ namespace: "type" as const, value })),
         source,
-        enrichedAt: null,
-      }).id
+      }).id, { lat, lng }
     );
+    // An unnamed pin starts blank, so its placeholder can ask for the name.
+    if (name === "Pinned location") setPinName("");
+    setManualPin(true);
   };
 
-  // Add a real Google result — coords + rating/price/hours come for free, and
-  // its first Google photo is pulled once in the background.
-  const addGoogle = (r: GooglePlace, backTo: Mode) => {
+  const addGoogle = (r: GooglePlace, backTo: Mode, partial = false) => {
     const dup = findDuplicate({ googlePlaceId: r.placeId, name: r.name, lat: r.lat, lng: r.lng });
     if (dup) return finishDuplicate(dup.id);
     // Google's guess splits two ways: the type seeds the chips (editable), and
@@ -257,7 +290,7 @@ export default function AddPlaceSheet({
     const derived = tagsFromGoogleTypes(r.googleTypes);
     const seedTypes = derived.filter((t) => t.namespace === "type").map((t) => t.value);
     const baseTags = derived.filter((t) => t.namespace !== "type");
-    toConfirm(r.name, r.area || r.address || undefined, backTo, baseTags, seedTypes, (notes, reelUrl, chosen) => {
+    toConfirm(r.name, [r.area, r.address].filter(Boolean).join(" · "), backTo, baseTags, seedTypes, (notes, reelUrl, chosen) => {
       const place = addPlace({
         googlePlaceId: r.placeId,
         name: r.name,
@@ -268,30 +301,53 @@ export default function AddPlaceSheet({
         lng: r.lng,
         status: "watchlist",
         myRating: null,
-        googleRating: r.googleRating,
-        googleReviewCount: r.googleReviewCount,
         myBudgetPerPerson: null,
-        googlePriceLevel: r.googlePriceLevel,
         notes,
         reelUrl,
         // What you picked on the confirm screen, plus the rest of what Google
         // implied — searchable immediately either way.
         tags: [...chosen.map((value) => ({ namespace: "type" as const, value })), ...baseTags],
         googleTypes: r.googleTypes,
-        openingPeriods: r.openingPeriods,
-        hoursText: r.hoursText,
         source: "search",
-        enrichedAt: new Date().toISOString(),
       });
-      // Enrich-once from Place Details: the editorial "lowdown", refreshed
-      // hours, and a cover photo — the research the assistant reads later.
-      void enrichPlaceFromGoogle(place.id, r.placeId);
       return place.id;
-    });
+    }, undefined, { id: r.placeId, partial });
+  };
+
+  // A suggestion is only a name. Fetch the place it stands for, then carry on
+  // as for any other result.
+  const pickSuggested = async (s: PlaceSuggestion) => {
+    if (pickInFlight.current || !currentSearch || currentSearch.session !== session.current) return;
+    const dup = findDuplicate({ googlePlaceId: s.placeId, name: "", lat: 0, lng: 0 });
+    if (dup) return finishDuplicate(dup.id);
+    const mine = {};
+    pickInFlight.current = mine;
+    session.current = "";
+    setPicking(s.placeId);
+    setPickFailed(false);
+    const got = await pickSuggestion(s.placeId, currentSearch.session);
+    if (pickInFlight.current !== mine) return;
+    pickInFlight.current = null;
+    setPicking(null);
+    if (!got) {
+      setPickFailed(true);
+      return;
+    }
+    addGoogle(got.place, "search", got.partial);
   };
 
   const saveConfirm = (beenAlready = false) => {
-    if (pending) finish(pending.commit(note.trim(), reel.trim() || undefined, types), { beenAlready });
+    if (!pending) return;
+    const name = pinName.trim() || pending.name;
+    if (pending.pin) {
+      const existing = findDuplicate({ ...pending.pin, name });
+      if (existing) {
+        // Anything typed here would be lost by jumping to the other pin.
+        if (note.trim() || reel.trim() !== (initialReel ?? "")) return setDupe({ id: existing.id, name: existing.name });
+        return finishDuplicate(existing.id, beenAlready);
+      }
+    }
+    finish(pending.commit(note.trim(), reel.trim() || undefined, types, name), { beenAlready });
   };
 
   // "Pin where I am": reverse-match the GPS fix to the real places around it.
@@ -311,10 +367,12 @@ export default function AddPlaceSheet({
         // proof of permission some browsers will ever give us — bank both the
         // fix and the fact that it was granted. See lib/bias.ts.
         noteGpsFix({ lat, lng });
+        noteGeoStatus("granted");
         noteGeoGranted();
         const { results } = await nearbyPlaces(lat, lng, accuracy);
         setLocating(false);
         if (results.length) {
+          cancelPick();
           setNearby({ lat, lng, results, accuracy });
           setMode("nearby");
         } else {
@@ -333,7 +391,10 @@ export default function AddPlaceSheet({
     );
   };
 
-  const coords = localCoords ?? linkCoords;
+  // While a link is still being read, an exact point already in it can be used.
+  const early = localCoords && !localCoords.approximate && (!urlMode || !mapLinkPlaceId(new URL(query))) ? localCoords : null;
+  const coords = urlMode ? (link ? link.coords ?? localCoords : early) : localCoords;
+  const approximate = !!(link?.coords ? link.approximate : localCoords?.approximate);
   // The glyph the sticker will carry: the type picked on this screen, else
   // whatever Google implied. A lucide icon is a component, so it is rendered
   // with createElement rather than as a JSX tag chosen during render.
@@ -345,7 +406,7 @@ export default function AddPlaceSheet({
     : null;
 
   return (
-    <div className="fixed inset-0 z-50" style={{ background: "rgba(10,8,12,0.64)" }} onClick={onClose}>
+    <div className="fixed inset-0 z-50" style={{ background: "rgba(10,8,12,0.64)" }} onClick={close}>
       <div
         ref={sheetRef}
         className="scroll-quiet absolute inset-x-0 bottom-0 max-h-[94dvh] overflow-y-auto pb-[max(1.5rem,env(safe-area-inset-bottom))]"
@@ -363,7 +424,7 @@ export default function AddPlaceSheet({
             <span className="h-[5px] w-10 rounded-full" style={{ background: "var(--ink-line)" }} />
           </div>
           <div className="flex items-center justify-between pb-3">
-            <div className="flex items-center gap-2.5">
+            <div className="flex min-w-0 items-center gap-2.5 pr-2">
               {mode !== "search" && (
                 <button
                   onClick={() => setMode(mode === "confirm" && pending ? pending.backTo : "search")}
@@ -378,11 +439,11 @@ export default function AddPlaceSheet({
                 className="text-[22px] font-medium leading-none tracking-[-0.01em]"
                 style={{ fontFamily: "var(--font-display)", color: "var(--text-primary)" }}
               >
-                {TITLES[mode]}
+                {mode === "confirm" && pending && !manualPin ? pending.name : TITLES[mode]}
               </h1>
             </div>
             <button
-              onClick={onClose}
+              onClick={close}
               aria-label="Close"
               className="press grid h-8 w-8 place-items-center rounded-full"
               style={{ background: "rgba(255,255,255,0.07)", color: "var(--text-secondary)" }}
@@ -410,9 +471,13 @@ export default function AddPlaceSheet({
                 <input
                   ref={inputRef}
                   value={q}
-                  onChange={(e) => setQ(e.target.value)}
+                  onChange={(e) => {
+                    const value = e.target.value;
+                    if (value.trim() !== query) { cancelPick(); setSearch(null); setResolved(null); }
+                    setQ(value);
+                  }}
                   placeholder="Name, or a Google Maps link"
-                  className="min-w-0 flex-1 bg-transparent text-[15px] outline-none"
+                  className="min-w-0 flex-1 bg-transparent text-[16px] outline-none"
                   style={{ color: "var(--text-primary)" }}
                 />
                 {/* fixed slot — the spinner never nudges the field */}
@@ -452,10 +517,22 @@ export default function AddPlaceSheet({
                     Or paste any Google Maps link someone sent.
                   </p>
                 )}
+                {showResults && pickFailed && (
+                  <div role="alert" className="py-3 text-center text-sm">
+                    Couldn’t open that place.
+                    <button className="press ml-2 underline" onClick={() => { setPickFailed(false); setSearch(null); setRetry((n) => n + 1); }}>Try again</button>
+                  </div>
+                )}
                 {showResults && gResults.map((r) => (
-                  <ResultRow key={r.placeId} r={r} onPick={() => addGoogle(r, "search")} />
+                  <ResultRow key={r.placeId} r={r} busy={picking === r.placeId} onPick={() => void pickSuggested(r)} />
                 ))}
-                {showResults && !gLoading && gResults.length === 0 && (
+                {showResults && currentSearch?.error && (
+                  <div role="status" className="py-4 text-center text-sm">
+                    Google search is unavailable.
+                    <button className="press ml-2 underline" onClick={() => { setSearch(null); setRetry((n) => n + 1); }}>Retry</button>
+                  </div>
+                )}
+                {showResults && currentSearch && !currentSearch.error && gResults.length === 0 && (
                   <p className="px-1 py-5 text-center text-[13px]" style={{ color: "var(--text-tertiary)" }}>
                     No matches — check the spelling or paste a link instead.
                   </p>
@@ -466,18 +543,18 @@ export default function AddPlaceSheet({
                 ))}
                 {coords && linkResults.length === 0 && (
                   <button
-                    onClick={() => addAt(coords.lat, coords.lng, "Pinned location", "paste", "search")}
+                    onClick={() => addAt(coords.lat, coords.lng, link?.name || "Pinned location", "paste", "search", approximate)}
                     className="press mt-1 flex h-12 w-full items-center gap-2.5 px-4"
                     style={WHITE_ACTION}
                   >
                     <Navigation2 size={16} strokeWidth={2.5} />
-                    <span className="text-[14.5px] font-semibold">Pin this location</span>
+                    <span className="text-[14.5px] font-semibold">{approximate ? "Use approximate map center" : "Pin this location"}</span>
                     <span className="ml-auto text-[11.5px]" style={{ fontFamily: "var(--font-mono)", opacity: 0.6 }}>
                       {coords.lat.toFixed(4)}, {coords.lng.toFixed(4)}
                     </span>
                   </button>
                 )}
-                {urlMode && !coords && linkResults.length === 0 && !resolving && (
+                {urlMode && !coords && linkResults.length === 0 && (
                   <p className="px-1 py-5 text-center text-[13px]" style={{ color: "var(--text-tertiary)" }}>
                     {resolveFailed ? "Couldn’t read that link — try the place’s name instead." : "Reading the link…"}
                   </p>
@@ -517,7 +594,7 @@ export default function AddPlaceSheet({
             <div className="pb-2">
               {/* what lands on the map: the sticker, on a scrap of the paper */}
               <div
-                className="grid h-[140px] w-full place-items-center overflow-hidden"
+                className="grid h-[66px] w-full place-items-center overflow-hidden"
                 style={{
                   borderRadius: "var(--radius)",
                   background: "radial-gradient(rgba(20,16,24,0.13) 1px, transparent 1.2px) 0 0 / 14px 14px, #f3f3f0",
@@ -525,7 +602,7 @@ export default function AddPlaceSheet({
               >
                 <div className="pointer-events-none max-w-[86%]">
                   <Pin
-                    name={pending.name}
+                    name={manualPin ? pinName.trim() || pending.name : pending.name}
                     glyph={pendingGlyph}
                     color="var(--s-watchlist)"
                     active
@@ -533,9 +610,23 @@ export default function AddPlaceSheet({
                   />
                 </div>
               </div>
+              {manualPin && <input aria-label="Place name" className="mt-3 w-full bg-transparent px-4 py-2.5 text-base outline-none" style={{ borderRadius: "var(--radius)", border: "1px solid var(--border-strong)", color: "var(--text-primary)" }} value={pinName} placeholder="Name this place" onChange={(e) => { setDupe(null); setPinName(e.target.value); }} />}
+              {dupe && (
+                <p role="alert" className="mt-2 text-[13px] leading-snug" style={{ color: "var(--text-secondary)" }}>
+                  {dupe.name} is already pinned here. Use a different name, or{" "}
+                  <button className="press underline" onClick={() => finishDuplicate(dupe.id)}>open that one</button> without this note.
+                </p>
+              )}
               {pending.sub && (
-                <p className="mt-2.5 truncate text-center text-[12.5px]" style={{ fontFamily: "var(--font-mono)", color: "var(--text-tertiary)" }}>
+                <p className="mt-2.5 text-center text-sm leading-snug" style={{ color: "var(--text-secondary)" }}>
                   {pending.sub}
+                </p>
+              )}
+
+              {(rating != null || detailsLimited) && (
+                <p className="mt-1 flex items-center justify-center gap-1 text-[12.5px]" style={{ color: "var(--text-secondary)" }}>
+                  {rating != null && <><Star size={11} fill="currentColor" /> {rating.toFixed(1)} · </>}
+                  Google Maps{detailsLimited ? " · Limit reached" : ""}
                 </p>
               )}
 
@@ -632,11 +723,12 @@ export default function AddPlaceSheet({
 // would become: the watchlist disc with the type Google implied, the name, the
 // address, the reference numbers in mono. Rows are separated by a hairline, not
 // boxed: a list of places, not a list of cards.
-function ResultRow({ r, onPick }: { r: GooglePlace; onPick: () => void }) {
+function ResultRow({ r, onPick, busy = false }: { r: PlaceSuggestion & Partial<GooglePlace>; onPick: () => void; busy?: boolean }) {
   const glyph = createElement(glyphFor({ tags: tagsFromGoogleTypes(r.googleTypes) }), { size: 18, strokeWidth: 2 });
   return (
     <button
       onClick={onPick}
+      aria-busy={busy}
       className="press flex w-full items-center gap-3 py-2.5 text-left"
       style={{ borderTop: "1px solid var(--ink-line)" }}
     >
@@ -653,16 +745,7 @@ function ResultRow({ r, onPick }: { r: GooglePlace; onPick: () => void }) {
           </span>
         )}
       </span>
-      {(r.googleRating != null || r.googlePriceLevel != null) && (
-        <span className="ml-auto shrink-0 text-[11.5px]" style={{ fontFamily: "var(--font-mono)", color: "var(--text-tertiary)" }}>
-          {r.googleRating != null && (
-            <span className="inline-flex items-center gap-0.5" style={{ color: "var(--text-secondary)" }}>
-              <Star size={10} fill="currentColor" strokeWidth={0} /> {r.googleRating.toFixed(1)}
-            </span>
-          )}
-          {r.googlePriceLevel != null && <span className="ml-1.5">{priceSigns(r.googlePriceLevel)}</span>}
-        </span>
-      )}
+      {busy && <Loader2 size={15} className="ml-auto shrink-0 animate-spin" style={{ color: "var(--text-tertiary)" }} />}
     </button>
   );
 }

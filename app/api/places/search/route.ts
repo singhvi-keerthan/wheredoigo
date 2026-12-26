@@ -1,9 +1,10 @@
+import { noteFailure, serviceFault } from "@/lib/health";
 import { FIELD_MASK_SEARCH, mapGooglePlace } from "@/lib/google";
 import { crossOrigin, forbidden } from "@/lib/api-guard";
 import { MAX_QUERY, paidGate, validLatLng } from "@/lib/paidGate";
 
 // Text Search (New). Turns a typed place name into real candidates with
-// coordinates + Google rating/price/hours. Server-side: key stays secret.
+// coordinates. Server-side: key stays secret.
 export async function POST(request: Request) {
   if (crossOrigin(request)) return forbidden();
   const key = process.env.GOOGLE_PLACES_API_KEY;
@@ -51,13 +52,16 @@ export async function POST(request: Request) {
 
     if (!res.ok) {
       console.error("[places] search failed", res.status);
+      if (serviceFault(res.status)) await noteFailure("google");
+      if (res.status === 429) return Response.json({ error: "rate_limited" }, { status: 429 });
       return Response.json({ error: "places_error", results: [] }, { status: 200 });
     }
 
     const data = await res.json();
-    const results = (data.places ?? []).map(mapGooglePlace);
+    const results = (data.places ?? []).map(mapGooglePlace).filter(Boolean);
     return Response.json({ results });
   } catch {
+    await noteFailure("google");
     return Response.json({ error: "fetch_failed", results: [] }, { status: 200 });
   }
 }

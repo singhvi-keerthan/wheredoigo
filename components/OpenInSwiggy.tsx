@@ -4,7 +4,7 @@ import { useState } from "react";
 import { ExternalLink, Search } from "lucide-react";
 import { findOnSwiggy, swiggyRestaurantUrl } from "@/lib/swiggyClient";
 import { updatePlace } from "@/lib/store";
-import { useIsSiteOwner } from "@/lib/sync/client";
+import { useSyncStatus } from "@/lib/sync/client";
 import type { Place } from "@/lib/types";
 import { PoweredBySwiggy } from "./PoweredBySwiggy";
 
@@ -12,13 +12,13 @@ import { PoweredBySwiggy } from "./PoweredBySwiggy";
 //
 // A place that knows its Swiggy id (a swipe save, or one found here before) is
 // a plain link — anyone can follow a link to swiggy.com. One that doesn't is
-// looked up by name, once, on a tap: that is a Dineout MCP search, so it is
-// owner-only like every Swiggy route, and the id it finds is banked on the
+// looked up by name, once, on a tap: that is a Dineout MCP search, so it needs an
+// account, and the id it finds is banked on the
 // place so the next tap is a link. Two taps the first time, not one, on
 // purpose: iOS blocks a page opening a window after an await, so the lookup
 // turns the button into the link rather than navigating on its own.
 export default function OpenInSwiggy({ place }: { place: Place }) {
-  const owner = useIsSiteOwner();
+  const signedIn = useSyncStatus().connected;
   const [state, setState] = useState<"idle" | "looking" | "none" | "failed">("idle");
 
   // A quiet pill in the place screen's link row (components/placeChrome.tsx
@@ -49,8 +49,8 @@ export default function OpenInSwiggy({ place }: { place: Place }) {
     );
   }
 
-  // Finding it needs the MCP, which answers only to the owner's device.
-  if (!owner) return null;
+  // Finding it needs an account (lib/swiggy-gate.ts).
+  if (!signedIn) return null;
 
   const find = async () => {
     setState("looking");

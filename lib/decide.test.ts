@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
-import { rankPlaces, areaMatches } from "./decide";
+import { rankPlaces, areaMatches, narrowToAsk } from "./decide";
 import type { Place } from "./types";
+import { toPublic } from "./public";
 
 let n = 0;
 function mk(over: Partial<Place>): Place {
@@ -45,11 +46,11 @@ describe("rankPlaces", () => {
     expect(ids(out)).toEqual([cafe.id]);
   });
 
-  it("applies the budget cap via Google price level when your spend is unknown", () => {
-    const pricey = mk({ googlePriceLevel: 4 }); // est ₹2500
-    const cheap = mk({ googlePriceLevel: 2 }); // est ₹800
-    const out = rankPlaces([pricey, cheap], { maxBudget: 1500 }, 1);
-    expect(ids(out)).toEqual([cheap.id]);
+  it("uses own spend and leaves unknown spend unfiltered", () => {
+    const unknown = mk({ googlePriceLevel: 4 });
+    const pricey = mk({ myBudgetPerPerson: 1600, googlePriceLevel: 2 });
+    const out = rankPlaces([unknown, pricey], { maxBudget: 1500 }, 1);
+    expect(ids(out)).toEqual([unknown.id]);
   });
 
   it("prefers your logged spend over the price-level estimate", () => {
@@ -86,7 +87,7 @@ describe("rankPlaces", () => {
   it("applies the rating floor off your rating once visited", () => {
     // Google says 3.2, you went and scored it 4.6 → clears a 4.0+ ask.
     const yours = mk({ status: "visited", googleRating: 3.2, myRating: 4.6 });
-    const theirs = mk({ googleRating: 3.9 });
+    const theirs = mk({ googleRating: 5 });
     const out = rankPlaces([yours, theirs], { minRating: 4 }, 1);
     expect(ids(out)).toEqual([yours.id]);
   });
@@ -114,13 +115,29 @@ describe("rankPlaces", () => {
     }
   });
 
+  it("uses the same Ask signals for place and visit notes", () => {
+    const visit = { id: "v1", visitedOn: "2026-01-01", notes: "", whoWith: "", rating: null, createdAt: "2026-01-01" };
+    const words = "Lovely rooftop and paella. The barbecue was great.";
+    const plain = mk({ visits: [visit] });
+    const fromPlace = { ...plain, notes: words };
+    const fromVisit = { ...plain, visits: [{ ...visit, notes: words }, visit] };
+    const query = { vibes: ["rooftop"], keywords: ["paella", "bar"] };
+    const rank = (p: Place) => rankPlaces([p], query, 1)[0];
+    expect(rank(fromVisit).score).toBe(rank(fromPlace).score);
+    expect(rank(fromVisit).reasons).toEqual(rank(fromPlace).reasons);
+    expect(rank(fromVisit).score).toBeGreaterThan(rank(plain).score);
+    expect(rank({ ...fromVisit, notes: words }).score).toBe(rank(fromVisit).score);
+    expect(narrowToAsk([plain, fromVisit], query, 1).places).toEqual([fromVisit]);
+    expect(toPublic(fromVisit).visits).toEqual([]);
+  });
+
   it("orders the same at every seed when the variety term is zero", () => {
     // Three places a fraction of a star apart — inside the default ±8 noise,
     // so the seed decides between them on the map. The swipe deck asks for
     // none of that and gets rating order, every time.
-    const a = mk({ googleRating: 4.5 });
-    const b = mk({ googleRating: 4.3 });
-    const c = mk({ googleRating: 4.4 });
+    const a = mk({ myRating: 4.5 });
+    const b = mk({ myRating: 4.3 });
+    const c = mk({ myRating: 4.4 });
     const at = (seed: number) => ids(rankPlaces([a, b, c], {}, seed, { varietyWeight: 0 }));
     expect(at(1)).toEqual([a.id, c.id, b.id]);
     for (const seed of [2, 3, 99]) expect(at(seed)).toEqual(at(1));
@@ -185,5 +202,14 @@ describe("areaMatches", () => {
     expect(areaMatches("Indiranagar", "")).toBe(false);
     expect(areaMatches("Indiranagar", "   ")).toBe(false);
     expect(areaMatches("!!!", "Indiranagar")).toBe(false); // normalises to empty
+  });
+});
+
+describe("open now", () => {
+  it("ignores legacy weekly hours when current hours have not been checked", () => {
+    const always = [{ open: { day: 0, hour: 0, minute: 0 } }];
+    const open = mk({ id: "open", openingPeriods: always });
+    const unknown = mk({ id: "unknown", openingPeriods: undefined });
+    expect(ids(rankPlaces([open, unknown], { openNow: true }, 1))).toEqual([]);
   });
 });

@@ -1,0 +1,50 @@
+# Checks the live site every hour. A failed run is what sends the email: GitHub
+# mails the person who last edited this schedule. The same problem on the same
+# day fails only once.
+name: Watch
+on:
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:
+permissions: {}
+concurrency: watch
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/cache@v4
+        with:
+          path: seen.txt
+          key: seen-${{ github.run_id }}
+          restore-keys: seen-
+      - name: Look for problems
+        id: look
+        run: |
+          touch seen.txt
+          get() { curl -fsS --max-time 30 --retry 3 --retry-all-errors --retry-delay 20 "$1"; }
+          now=""
+          if body=$(get https://wheredoigokeerthan.vercel.app/api/health); then
+            now=$(jq -r '.problems[]' <<< "$body") || now="health check gave an unreadable answer"
+          else
+            now="health check did not answer"
+          fi
+          get https://wheredoigokeerthan.vercel.app/ > /dev/null || now="$now"$'\n'"the map page did not load"
+          today=$(date -u +%F)
+          grep "^$today " seen.txt > today.txt || true
+          sed '/^$/d' <<< "$now" | sed "s/^/$today /" > found.txt
+          grep -vxFf today.txt found.txt > new.txt || true
+          sort -u today.txt found.txt > seen.txt
+          cat new.txt
+          echo "new=$(wc -l < new.txt | tr -d ' ')" >> "$GITHUB_OUTPUT"
+      # After the cache step's own save, which is skipped when a job fails.
+      - uses: actions/cache/save@v4
+        if: steps.look.outputs.new != '0'
+        with:
+          path: seen.txt
+          key: seen-${{ github.run_id }}
+      - name: Report
+        if: steps.look.outputs.new != '0'
+        run: |
+          while read -r line; do echo "::error::$line"; done < new.txt
+          exit 1
