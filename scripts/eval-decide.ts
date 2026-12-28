@@ -178,8 +178,7 @@ const client = new Anthropic();
 
 // --model <id> grades another model on the same cases. Dollars per million
 // tokens, in and out, from platform.claude.com/docs/en/about-claude/pricing.
-const OLDER = "claude-haiku-4-5";
-const PRICES: Record<string, [number, number]> = { [OLDER]: [1, 5], "claude-haiku-5-5": [0.1, 0.5] };
+const PRICES: Record<string, [number, number]> = { [ASK_MODEL]: [0.1, 0.5] };
 const modelArg = process.argv.indexOf("--model");
 const MODEL = modelArg > -1 ? process.argv[modelArg + 1] : ASK_MODEL;
 const spent = { in: 0, out: 0 };
@@ -190,7 +189,7 @@ async function callModel(prompt: string): Promise<DecideQuery> {
   const message = await client.messages.create({
     model: MODEL,
     max_tokens: 4096,
-    ...(MODEL === OLDER ? { temperature: 0 } : { thinking: { type: "disabled" as const } }),
+    thinking: { type: "disabled" },
     output_config: { format: { type: "json_schema", schema: DECIDE_SCHEMA } },
     messages: [{ role: "user", content: buildDecideInstruction(prompt) }],
   });
