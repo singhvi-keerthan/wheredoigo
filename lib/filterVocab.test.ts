@@ -96,8 +96,9 @@ describe("the deck's filter vocabulary", () => {
 
   it("labels values for people, not as stored tags", () => {
     expect(labelOf("north-indian")).toBe("North Indian");
-    expect(labelOf("lively")).toBe("Live music");
-    expect(labelOf("vegetarian")).toBe("Pure veg");
+    expect(labelOf("lively")).toBe("Lively");
+    expect(labelOf("live-music")).toBe("Live music");
+    expect(labelOf("pure-veg")).toBe("Pure veg");
     expect(labelOf("café")).toBe("Café");
   });
 

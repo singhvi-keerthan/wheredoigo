@@ -351,6 +351,12 @@ export default function PublicShell({ places, updatedAgo, initialPlaceId = null 
 
       <AskSheet
         open={askOpen}
+        active={!!askQuery}
+        onClear={() => {
+          setAskQuery(null);
+          setAskSaid("");
+          hours.check(null);
+        }}
         ratingLabel="Keerthan’s rating"
         onClose={() => setAskOpen(false)}
         onApply={(q, said) => {

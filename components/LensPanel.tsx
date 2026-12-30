@@ -3,7 +3,9 @@
 import { useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { X, Search, ChevronLeft, ChevronDown, Map as MapIcon, Clock } from "lucide-react";
-import type { DecideQuery } from "@/lib/decide";
+import { usePlaces } from "@/lib/store";
+import MatchSwitch from "./MatchSwitch";
+import { matchModeOf, type DecideQuery } from "@/lib/decide";
 import { buildSearchPlan, type SwiggySearchPlan } from "@/lib/swiggyTerms";
 import type { DeckSource } from "@/lib/deck";
 import { ownerHeaders, useIsSiteOwner } from "@/lib/sync/client";
@@ -30,6 +32,8 @@ import {
   searchablePicks,
   suggest,
   toggleTag,
+  setMatch,
+  tagsOn,
   type Filters,
   type Suggestion,
 } from "@/lib/filterVocab";
@@ -215,8 +219,10 @@ export default function LensPanel({
   // after you've moved on (switched off Saved, asked again) is dropped
   // instead of overwriting what you did since.
   const askSeq = useRef(0);
+  const places = usePlaces();
+  const ownTags = useMemo(() => tagsOn(places), [places]);
   const areas = useMemo(() => areasFor(source), [areasFor, source]);
-  const suggestions = useMemo(() => suggest(text, source, areas), [text, source, areas]);
+  const suggestions = useMemo(() => suggest(text, source, areas, ownTags), [text, source, areas, ownTags]);
   // On Saved the search box also takes a sentence: your own places can
   // answer one (rankPlaces reads the whole query), Swiggy's search can't.
   const canAsk = source === "saved" && text.trim().length >= 3;
@@ -334,7 +340,20 @@ export default function LensPanel({
     const chips = chipsFor(g, source, draft[g.field]);
     if (chips.length === 0) return null;
     return (
-      <Section key={g.field} title={g.title} hint="pick any">
+      <Section
+        key={g.field}
+        title={g.title}
+        hint={
+          draft[g.field].length > 1 ? (
+            <MatchSwitch
+              group={g.title}
+              count={draft[g.field].length}
+              mode={matchModeOf(draft.match, g.field)}
+              onPick={(mode) => setDraft((d) => setMatch(d, g.field, mode))}
+            />
+          ) : undefined
+        }
+      >
         {chips.map((v) => (
           <Chip
             key={v}
@@ -743,10 +762,10 @@ function withValue(presets: number[], v: number | null): number[] {
   return v == null || presets.includes(v) ? presets : [...presets, v].sort((a, b) => a - b);
 }
 
-function Section({ title, hint, children }: { title: string; hint?: string; children: React.ReactNode }) {
+function Section({ title, hint, children }: { title: string; hint?: React.ReactNode; children: React.ReactNode }) {
   return (
     <div className="mt-4">
-      <div className="mb-2 flex items-baseline justify-between">
+      <div className="mb-2 flex min-h-[36px] items-center justify-between gap-3">
         <span className="text-[11px] font-bold uppercase tracking-[0.08em]" style={{ color: "var(--text-tertiary)" }}>
           {title}
         </span>

@@ -20,6 +20,9 @@ const NEG_BEFORE = /\b(no|not|non|without|avoid|skip|except|hate|dislike)\b[\s\w
 // built around stays intact.
 const ALIASES: Record<string, string[]> = {
   "park-garden": ["park", "garden"],
+  "pure-veg": ["pure vegetarian"],
+  "veg-options": ["veg", "vegetarian"],
+  pub: ["brewery", "microbrewery", "brewpub"],
 };
 
 // Split matched vocabulary into wanted vs avoided by looking for a negation word
@@ -33,12 +36,14 @@ function classify(vals: string[], t: string): { inc: string[]; exc: string[] } {
   for (const v of vals) {
     const spaced = v.replace(/-/g, " ");
     const forms = [v, ...(spaced === v ? [] : [spaced]), ...(ALIASES[v] ?? [])];
-    const hits = forms.flatMap((f) => wordHits(t, f));
+    // "Pure veg" and "non-veg" both contain "veg" and neither asks for veg options.
+    const hay = v === "veg-options" ? t.replace(/\b(pure|non)[\s-]?veg(etarian)?\b/g, (m) => " ".repeat(m.length)) : t;
+    const hits = forms.flatMap((f) => wordHits(hay, f));
     if (!hits.length) continue;
     let negated = false;
     let plain = false;
     for (const i of hits) {
-      if (NEG_BEFORE.test(t.slice(Math.max(0, i - 16), i))) negated = true;
+      if (NEG_BEFORE.test(hay.slice(Math.max(0, i - 16), i))) negated = true;
       else plain = true;
     }
     if (negated) exc.push(v);

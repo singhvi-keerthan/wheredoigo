@@ -116,6 +116,8 @@ export interface Place {
   // save, or banked the first time "Open in Swiggy" finds the place by name.
   swiggyId?: string;
   tags: Tag[];
+  // Tags taken off by hand ("type:bar"), so a guess from Google never puts one back.
+  removedTags?: string[];
   photos: Photo[];
   visits: Visit[];
 
@@ -147,6 +149,7 @@ export const TAG_OPTIONS: Record<TagNamespace, string[]> = {
     "restaurant",
     "café",
     "bar",
+    "pub",
     "dessert",
     "street-food",
     "museum",
@@ -161,6 +164,9 @@ export const TAG_OPTIONS: Record<TagNamespace, string[]> = {
     "italian",
     "south-indian",
     "north-indian",
+    "andhra",
+    "kerala",
+    "multicuisine",
     "japanese",
     "chinese",
     "thai",
@@ -186,8 +192,11 @@ export const TAG_OPTIONS: Record<TagNamespace, string[]> = {
     "momos",
     "wings",
     "shawarma",
+    "coffee",
+    "craft-beer",
+    "cocktails",
   ],
-  occasion: ["date", "family", "friends", "solo", "work", "celebration"],
+  occasion: ["date", "family", "friends", "cousins", "solo", "work", "celebration"],
   vibe: [
     "quiet",
     "lively",
@@ -200,11 +209,13 @@ export const TAG_OPTIONS: Record<TagNamespace, string[]> = {
   ],
   practical: [
     "groups",
-    "vegetarian",
+    "pure-veg",
+    "veg-options",
     "vegan-options",
     "reservation-needed",
     "pet-friendly",
     "late-night",
+    "live-music",
     "parking",
   ],
 };
@@ -212,15 +223,15 @@ export const TAG_OPTIONS: Record<TagNamespace, string[]> = {
 export const NAMESPACE_LABELS: Record<TagNamespace, string> = {
   type: "Type",
   cuisine: "Cuisine",
-  staple: "Staple",
-  occasion: "Occasion",
+  staple: "Dishes & drinks",
+  occasion: "Good for",
   vibe: "Vibe",
   practical: "Practical",
 };
 
 // The types where you actually eat or drink. Drives which questions the visit
 // form asks and which tag namespaces it offers.
-export const FOOD_TYPES = new Set(["restaurant", "café", "bar", "dessert", "street-food"]);
+export const FOOD_TYPES = new Set(["restaurant", "café", "bar", "pub", "dessert", "street-food"]);
 
 // Namespaces that only make sense somewhere you eat — a viewpoint has no
 // cuisine and no staple dish.
@@ -246,6 +257,91 @@ export function dimensionsFor(tags: Tag[]): RatingDimension[] {
 export function namespacesFor(tags: Tag[]): TagNamespace[] {
   const all = Object.keys(TAG_OPTIONS) as TagNamespace[];
   return isFoodPlace(tags) ? all : all.filter((ns) => !FOOD_NAMESPACES.has(ns));
+}
+
+const tagKey = (t: Tag) => `${t.namespace}:${t.value}`;
+
+// The record of tags taken off by hand, after an edit from one set to another.
+export function removedAfter(was: string[] | undefined, before: Tag[], after: Tag[]): string[] | undefined {
+  const on = new Set(after.map(tagKey));
+  const off = [...new Set([...(was ?? []), ...before.map(tagKey)])].filter((k) => !on.has(k));
+  return off.length ? off : undefined;
+}
+
+export function withoutRemoved(tags: Tag[], removed: string[] | undefined): Tag[] {
+  if (!removed?.length) return tags;
+  // Google's vegetarian guess was stored as `vegetarian` before it was veg options.
+  const off = new Set(removed.includes("practical:vegetarian") ? [...removed, "practical:veg-options"] : removed);
+  return tags.filter((t) => !off.has(tagKey(t)));
+}
+
+// The chips worth asking about first at each kind of place: coffee at a café,
+// craft beer at a pub. Everything else stays one tap away (fittingChips).
+type Kind = "restaurant" | "café" | "bar" | "pub" | "dessert" | "street-food" | "other";
+const LEAD: Partial<Record<TagNamespace, Record<Kind, string[]>>> = {
+  cuisine: {
+    restaurant: ["multicuisine", "north-indian", "south-indian", "andhra", "kerala", "chinese", "italian", "continental"],
+    "café": ["continental", "italian", "multicuisine"],
+    bar: ["multicuisine", "north-indian", "continental", "chinese"],
+    pub: ["multicuisine", "north-indian", "continental", "chinese"],
+    dessert: [],
+    "street-food": ["south-indian", "north-indian", "chinese"],
+    other: [],
+  },
+  staple: {
+    restaurant: ["biryani", "dosa", "pizza", "pasta", "burger", "noodles", "sushi"],
+    "café": ["coffee", "sandwich", "pasta", "pizza", "burger"],
+    bar: ["cocktails", "craft-beer", "wings", "pizza"],
+    pub: ["craft-beer", "cocktails", "wings", "pizza"],
+    dessert: ["coffee"],
+    "street-food": ["dosa", "momos", "shawarma", "sandwich", "noodles", "biryani"],
+    other: [],
+  },
+  occasion: {
+    restaurant: ["date", "family", "friends", "cousins", "celebration", "solo"],
+    "café": ["work", "date", "friends", "cousins", "solo"],
+    bar: ["friends", "date", "cousins", "celebration"],
+    pub: ["friends", "date", "cousins", "celebration"],
+    dessert: ["friends", "date", "family", "cousins"],
+    "street-food": ["friends", "cousins", "family", "solo"],
+    other: ["friends", "date", "family", "cousins", "solo"],
+  },
+  vibe: {
+    restaurant: ["quiet", "lively", "romantic", "outdoor", "rooftop", "fine-dining"],
+    "café": ["quiet", "cozy", "lively", "outdoor", "instagrammable"],
+    bar: ["lively", "rooftop", "outdoor", "romantic", "instagrammable"],
+    pub: ["lively", "rooftop", "outdoor", "instagrammable"],
+    dessert: ["cozy", "instagrammable", "outdoor"],
+    "street-food": ["lively", "outdoor"],
+    other: ["quiet", "lively", "romantic", "outdoor", "instagrammable"],
+  },
+  practical: {
+    restaurant: ["pure-veg", "veg-options", "groups", "reservation-needed", "parking"],
+    "café": ["pure-veg", "veg-options", "pet-friendly", "parking", "late-night"],
+    bar: ["live-music", "groups", "reservation-needed", "late-night", "parking"],
+    pub: ["live-music", "groups", "reservation-needed", "late-night", "parking"],
+    dessert: ["pure-veg", "veg-options", "late-night", "parking"],
+    "street-food": ["pure-veg", "veg-options", "late-night", "parking"],
+    other: ["groups", "parking", "pet-friendly"],
+  },
+};
+
+// Still read where a place carries them, no longer offered: Pure veg / Veg
+// options and Late night say the same thing better.
+const RETIRED = new Set(["vegetarian", "open-late-night"]);
+
+// The chips to show for one group at this place, and the ones behind "More".
+// What the place already carries always shows, whoever's list it came from. A
+// place with no type yet gets the full list: there is nothing to fit it to.
+export function fittingChips(tags: Tag[], ns: TagNamespace, custom: string[] = []): { shown: string[]; more: string[] } {
+  const on = tags.filter((t) => t.namespace === ns).map((t) => t.value);
+  const all = [...new Set([...TAG_OPTIONS[ns], ...custom.filter((v) => !RETIRED.has(v)), ...on])];
+  const byKind = LEAD[ns];
+  const kinds = tags.filter((t) => t.namespace === "type").map((t) => t.value);
+  if (!byKind || !kinds.length) return { shown: all, more: [] };
+  const lead = kinds.flatMap((k) => byKind[k as Kind] ?? (FOOD_TYPES.has(k) ? [] : byKind.other));
+  const shown = [...new Set([...lead, ...on])];
+  return { shown, more: all.filter((v) => !shown.includes(v)) };
 }
 
 // Colors must mirror the --s-* CSS vars (these are used in non-CSS contexts).

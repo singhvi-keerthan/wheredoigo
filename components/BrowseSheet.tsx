@@ -1,5 +1,6 @@
 "use client";
 
+import { labelOf } from "@/lib/filterVocab";
 import { carouselIndex } from "@/lib/format";
 
 import { useEffect, useRef, useState } from "react";
@@ -21,7 +22,7 @@ const TITLES: Record<BrowseMode, string> = {
   gallery: "Gallery",
   type: "By type",
   cuisine: "By cuisine",
-  staple: "Staples",
+  staple: "Dishes & drinks",
   area: "By area",
 };
 
@@ -173,8 +174,8 @@ export default function BrowseSheet({
             {groups.map((g) => (
               <section key={g.value}>
                 <div className="mb-2 flex items-baseline gap-2">
-                  <h2 className="text-[15px] font-semibold capitalize tracking-[-0.01em]" style={{ color: "var(--text-primary)" }}>
-                    {g.value}
+                  <h2 className="text-[15px] font-semibold tracking-[-0.01em]" style={{ color: "var(--text-primary)" }}>
+                    {mode === "area" ? g.value : labelOf(g.value)}
                   </h2>
                   <span className="font-[family-name:var(--font-mono)] text-[12px]" style={{ color: "var(--text-tertiary)" }}>
                     {g.places.length}

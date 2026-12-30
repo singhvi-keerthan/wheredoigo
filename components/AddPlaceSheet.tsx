@@ -1,6 +1,7 @@
 "use client";
 
-import { createElement, useEffect, useRef, useState } from "react";
+import { labelOf } from "@/lib/filterVocab";
+import { createElement, useEffect, useEffectEvent, useRef, useState } from "react";
 import {
   X,
   Search,
@@ -20,7 +21,9 @@ import {
   type GooglePlace, type PlaceSuggestion,
 } from "@/lib/places";
 import { tagsFromGoogleTypes } from "@/lib/googleTags";
-import { TAG_OPTIONS, type CaptureSource, type Tag } from "@/lib/types";
+import { pushBack } from "@/lib/backStack";
+import { useBack } from "./useBack";
+import { TAG_OPTIONS, removedAfter, type CaptureSource, type Tag } from "@/lib/types";
 import { searchBias, noteGpsFix, noteGeoGranted, noteGeoStatus } from "@/lib/bias";
 import { glyphFor } from "./PlaceGlyph";
 import Pin from "./Pin";
@@ -91,7 +94,7 @@ export default function AddPlaceSheet({
     setPicking(null);
     setPickFailed(false);
   };
-  const close = () => { cancelPick(); onClose(); };
+  const locateRun = useRef(0);
   const [retry, setRetry] = useState(0);
   const [pinName, setPinName] = useState("");
   const [manualPin, setManualPin] = useState(false);
@@ -122,28 +125,54 @@ export default function AddPlaceSheet({
   const rating = pickedRating?.id === googlePick?.id ? pickedRating?.rating : null;
   const detailsLimited = googlePick?.partial || (pickedRating?.id === googlePick?.id && pickedRating?.limited);
 
-  // Escape mirrors the Back button rather than closing outright: this sheet is
-  // a couple of screens deep (search/nearby → confirm) and a blunt dismiss
-  // halfway through would throw away a place you'd already picked. Step back
-  // one level; from the field, leave. Same target the ArrowLeft uses.
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      if (mode === "search") { pickInFlight.current = null; onClose(); }
-      else setMode(mode === "confirm" && pending ? pending.backTo : "search");
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, mode, pending, onClose]);
   const [note, setNote] = useState("");
   const [reel, setReel] = useState(initialReel ?? ""); // optional Instagram reel link, taken on confirm
   // What kind of place this is. Seeded from Google's types where it knows, but
   // always editable and always offered — this app maps viewpoints and museums,
   // not only somewhere to eat, and Google is silent on plenty of them.
   const [types, setTypes] = useState<string[]>([]);
+  const edited = !!pending && (!!note.trim() || (!!pending.pin && pinName !== (pending.name === "Pinned location" ? "" : pending.name)) || reel.trim() !== (initialReel ?? "") ||
+    types.length !== pending.seedTypes.length || types.some((t) => !pending.seedTypes.includes(t)));
+  const close = () => {
+    if (edited && !window.confirm("Discard this place?")) return false;
+    locateRun.current++;
+    cancelPick();
+    onClose();
+    return true;
+  };
+
+  // Escape mirrors the Back button rather than closing outright: this sheet is
+  // a couple of screens deep (search/nearby → confirm) and a blunt dismiss
+  // halfway through would throw away a place you'd already picked. Step back
+  // one level; from the field, leave. Same target the ArrowLeft uses.
+  const requestClose = useEffectEvent(() => { close(); });
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (mode === "search") requestClose();
+      else setMode(mode === "confirm" && pending ? pending.backTo : "search");
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open, mode, pending]);
+  // The phone's Back steps back a screen, as the arrow does.
+  const viaNearby = mode === "nearby" || (mode === "confirm" && pending?.backTo === "nearby");
+  const backOut = useEffectEvent(() => close());
+  useEffect(() => {
+    if (!open) return;
+    let active = true;
+    let release = pushBack(onBack);
+    // "Keep editing" puts the entry back, or the next Back would leave the app.
+    function onBack() {
+      if (!backOut()) queueMicrotask(() => { if (active) release = pushBack(onBack); });
+    }
+    return () => { active = false; release(); };
+  }, [open]);
+  useBack(open && viaNearby, () => setMode("search"));
+  useBack(open && mode === "confirm", () => setMode(pending?.backTo ?? "search"));
   const inputRef = useRef<HTMLInputElement>(null);
-  useEffect(() => () => { pickInFlight.current = null; }, [open]);
+  useEffect(() => () => { pickInFlight.current = null; locateRun.current++; }, [open]);
   const { sheetRef, handleProps } = useSheetDrag(close);
 
   // Focus the field whenever the search screen is showing (mounted fresh each
@@ -247,13 +276,21 @@ export default function AddPlaceSheet({
     googlePick?: Pending["googlePick"]
   ) => {
     cancelPick();
+    locateRun.current++;
+    setLocating(false);
     setManualPin(false);
     setDupe(null);
-    setPinName(name);
-    setNote("");
-    // A shared reel is the reason this sheet opened; it survives picking a place.
-    setReel(initialReel ?? "");
-    setTypes(seedTypes);
+    // Going back and picking the same place again keeps what was typed for it.
+    const same = !!pending && (googlePick
+      ? pending.googlePick?.id === googlePick.id
+      : !!pin && pending.pin?.lat === pin.lat && pending.pin?.lng === pin.lng);
+    if (!same) {
+      setPinName(name === "Pinned location" ? "" : name);
+      setNote("");
+      // A shared reel is the reason this sheet opened; it survives picking a place.
+      setReel(initialReel ?? "");
+      setTypes(seedTypes);
+    }
     setPickedRating(null);
     setPending({ name, sub, backTo, baseTags, seedTypes, commit, pin, googlePick });
     setMode("confirm");
@@ -277,8 +314,6 @@ export default function AddPlaceSheet({
         source,
       }).id, { lat, lng }
     );
-    // An unnamed pin starts blank, so its placeholder can ask for the name.
-    if (name === "Pinned location") setPinName("");
     setManualPin(true);
   };
 
@@ -307,6 +342,7 @@ export default function AddPlaceSheet({
         // What you picked on the confirm screen, plus the rest of what Google
         // implied — searchable immediately either way.
         tags: [...chosen.map((value) => ({ namespace: "type" as const, value })), ...baseTags],
+        removedTags: removedAfter(undefined, derived, [...chosen.map((value) => ({ namespace: "type" as const, value })), ...baseTags]),
         googleTypes: r.googleTypes,
         source: "search",
       });
@@ -360,6 +396,7 @@ export default function AddPlaceSheet({
     }
     setGeoError(null);
     setLocating(true);
+    const run = ++locateRun.current;
     navigator.geolocation.getCurrentPosition(
       async (pos) => {
         const { latitude: lat, longitude: lng, accuracy } = pos.coords;
@@ -370,6 +407,8 @@ export default function AddPlaceSheet({
         noteGeoStatus("granted");
         noteGeoGranted();
         const { results } = await nearbyPlaces(lat, lng, accuracy);
+        // You typed, picked or left while this was looking.
+        if (run !== locateRun.current) return;
         setLocating(false);
         if (results.length) {
           cancelPick();
@@ -380,6 +419,7 @@ export default function AddPlaceSheet({
         }
       },
       (err) => {
+        if (run !== locateRun.current) return;
         setLocating(false);
         setGeoError(
           err.code === err.PERMISSION_DENIED
@@ -473,7 +513,7 @@ export default function AddPlaceSheet({
                   value={q}
                   onChange={(e) => {
                     const value = e.target.value;
-                    if (value.trim() !== query) { cancelPick(); setSearch(null); setResolved(null); }
+                    if (value.trim() !== query) { cancelPick(); locateRun.current++; setLocating(false); setSearch(null); setResolved(null); }
                     setQ(value);
                   }}
                   placeholder="Name, or a Google Maps link"
@@ -650,7 +690,7 @@ export default function AddPlaceSheet({
                       }}
                     >
                       {on && <Check size={11} strokeWidth={3} />}
-                      {v}
+                      {labelOf(v)}
                     </button>
                   );
                 })}

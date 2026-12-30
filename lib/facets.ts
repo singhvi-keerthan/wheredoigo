@@ -1,4 +1,4 @@
-import type { Place, TagNamespace } from "./types";
+import { withoutRemoved, type Place, type TagNamespace } from "./types";
 import { tagsFromGoogleTypes } from "./googleTags";
 import { hasWordUnless, visitNoteTexts } from "./words";
 
@@ -49,6 +49,7 @@ const PHRASES: Record<TagNamespace, Record<string, readonly string[]>> = {
   type: {
     restaurant: ["restaurant", "eatery", "dining room", "bistro"],
     "café": ["cafe", "café", "coffee", "espresso", "roastery", "tea room", "coffee shop"],
+    pub: ["pub", "gastropub", "brewery", "microbrewery", "brewpub", "taproom", "tavern"],
     bar: ["bar", "pub", "brewery", "brewpub", "taproom", "tavern", "cocktail", "nightclub", "lounge"],
     dessert: ["dessert", "bakery", "patisserie", "ice cream", "gelato", "creamery", "chocolaterie"],
     "street-food": ["street food", "chaat", "food court", "food truck", "stall"],
@@ -71,6 +72,9 @@ const PHRASES: Record<TagNamespace, Record<string, readonly string[]>> = {
       "idli", "sambar", "dosa", "vada", "filter coffee", "benne", "uttapam",
     ],
     "north-indian": ["north indian", "punjabi", "tandoor", "dhaba", "awadhi"],
+    andhra: ["andhra"],
+    kerala: ["kerala", "malabar"],
+    multicuisine: ["multicuisine", "multi-cuisine", "multi cuisine"],
     japanese: ["japanese", "izakaya", "teppanyaki", "yakitori"],
     chinese: ["chinese", "sichuan", "szechuan", "cantonese", "dim sum", "hakka"],
     thai: ["thai"],
@@ -94,11 +98,15 @@ const PHRASES: Record<TagNamespace, Record<string, readonly string[]>> = {
     momos: ["momo", "dumpling"],
     wings: ["wings", "chicken wings"],
     shawarma: ["shawarma"],
+    coffee: ["coffee", "espresso", "roastery"],
+    "craft-beer": ["craft beer", "microbrewery", "brewery", "brewpub", "taproom"],
+    cocktails: ["cocktail"],
   },
   occasion: {
     // Not bare "date" — "up to date" is not a date night.
     date: ["date night", "romantic", "couples", "candlelit"],
     family: ["family", "kid friendly", "kids", "children"],
+    cousins: ["cousins"],
     friends: ["friends", "hangout", "catch up", "group outing"],
     solo: ["solo", "counter seating", "bar seating"],
     work: ["work", "laptop", "wifi", "co-working", "meeting"],
@@ -119,11 +127,13 @@ const PHRASES: Record<TagNamespace, Record<string, readonly string[]>> = {
   },
   practical: {
     groups: ["groups", "large parties", "banquet", "private dining"],
-    vegetarian: ["vegetarian", "pure veg", "satvik", "jain food"],
+    "pure-veg": ["pure veg", "pure vegetarian"],
+    "veg-options": ["vegetarian", "veg options", "pure veg", "satvik", "jain food"],
     "vegan-options": ["vegan"],
     "reservation-needed": ["reservation", "reservations", "booking required"],
     "pet-friendly": ["pet friendly", "pet-friendly", "dog friendly", "dog-friendly"],
     "late-night": ["late night", "late-night", "open late", "till late", "midnight"],
+    "live-music": ["live music", "live band", "live gig"],
     parking: ["parking", "valet"],
   },
 };
@@ -155,14 +165,35 @@ function textOf(p: Place): string {
 export function knownValues(p: Place, ns: TagNamespace): Set<string> {
   const out = new Set<string>();
   for (const t of p.tags) if (t.namespace === ns) out.add(t.value);
-  for (const t of tagsFromGoogleTypes(p.googleTypes)) if (t.namespace === ns) out.add(t.value);
+  for (const t of withoutRemoved(tagsFromGoogleTypes(p.googleTypes), p.removedTags)) if (t.namespace === ns) out.add(t.value);
   return out;
 }
 
+// A narrower tag answers the broader ask: a pub is a bar, an Andhra kitchen is
+// South Indian, a pure veg one has veg options. Never the other way round. The
+// last two rows are tags people already have: `vegetarian` never said whether
+// it meant pure veg, so it only counts as veg options.
+const ANSWERS: Partial<Record<TagNamespace, Record<string, readonly string[]>>> = {
+  type: { bar: ["pub"] },
+  cuisine: { "south-indian": ["andhra", "kerala"] },
+  practical: {
+    "veg-options": ["pure-veg", "vegetarian"],
+    "late-night": ["open-late-night"],
+  },
+};
+
+function carries(p: Place, ns: TagNamespace, value: string, known: Set<string>): boolean {
+  if (known.has(value) || ANSWERS[ns]?.[value]?.some((v) => known.has(v))) return true;
+  // Every café has coffee; nobody should have to tag it.
+  return ns === "staple" && value === "coffee" && knownValues(p, "type").has("café");
+}
+
 // Does the place's own text claim this value?
-function textSays(hay: string, ns: TagNamespace, value: string): boolean {
+function textSays(p: Place, hay: string, ns: TagNamespace, value: string): boolean {
   const phrases = PHRASES[ns]?.[value];
-  if (!phrases?.length) return false;
+  if (!phrases?.length || !withoutRemoved([{ namespace: ns, value }], p.removedTags).length) return false;
+  // "Not a pure veg restaurant" says the opposite.
+  if (value === "pure-veg") hay = hay.replace(/\b(?:not|isn['’]t|never|no longer)\s+(?:\w+\s+){0,2}pure[\s-]veg\w*/g, " ");
   return phrases.some((phrase) => hasWordUnless(hay, phrase, CANCELLING_PREFIXES[phrase] ?? []));
 }
 
@@ -177,15 +208,20 @@ export function matchedValue(
 ): string | null {
   if (!wanted.length) return null;
   const known = knownValues(p, ns);
-  const tagged = wanted.find((w) => known.has(w));
+  const tagged = wanted.find((w) => carries(p, ns, w, known));
   if (tagged) return tagged;
   const texts = [textOf(p), ...visitNoteTexts(p)];
-  return wanted.find((w) => texts.some((text) => textSays(text, ns, w))) ?? null;
+  return wanted.find((w) => texts.some((text) => textSays(p, text, ns, w))) ?? null;
 }
 
 // The verdict for one namespace against the values an ask named.
-export function facetVerdict(p: Place, ns: TagNamespace, wanted: readonly string[]): Verdict {
+// `every` asks for all of them (parking AND pure veg) rather than any one.
+export function facetVerdict(p: Place, ns: TagNamespace, wanted: readonly string[], every = false): Verdict {
   if (!wanted.length) return null; // not asked for → not a constraint
+  if (every && wanted.length > 1) {
+    const each = wanted.map((w) => facetVerdict(p, ns, [w]));
+    return each.includes(false) ? false : each.includes(null) ? null : true;
+  }
   if (matchedValue(p, ns, wanted) !== null) return true;
   // A filled-in tag set that doesn't include what was asked is a real "no".
   // An empty one is silence.
@@ -208,7 +244,7 @@ export function facetVerdict(p: Place, ns: TagNamespace, wanted: readonly string
 export function carriesAny(p: Place, ns: TagNamespace, avoid: readonly string[]): boolean {
   if (!avoid.length) return false;
   const known = knownValues(p, ns);
-  return avoid.some((a) => known.has(a));
+  return avoid.some((a) => carries(p, ns, a, known));
 }
 
 // How well a place answers the whole ask across every namespace it named.
@@ -225,7 +261,8 @@ const NS_ORDER: TagNamespace[] = ["type", "cuisine", "staple", "occasion", "vibe
 
 export function scoreFacets(
   p: Place,
-  wantedBy: Partial<Record<TagNamespace, readonly string[]>>
+  wantedBy: Partial<Record<TagNamespace, readonly string[]>>,
+  every: (ns: TagNamespace) => boolean = () => false
 ): FacetScore {
   let matched = 0;
   let contradicted = 0;
@@ -234,7 +271,7 @@ export function scoreFacets(
     const want = wantedBy[ns];
     if (!want?.length) continue;
     asked++;
-    const v = facetVerdict(p, ns, want);
+    const v = facetVerdict(p, ns, want, every(ns));
     if (v === true) matched++;
     else if (v === false) contradicted++;
   }

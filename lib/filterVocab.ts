@@ -1,6 +1,9 @@
-import { TAG_OPTIONS } from "./types";
+import { TAG_OPTIONS, type TagNamespace } from "./types";
+import type { Place } from "./types";
 import type { DeckSource } from "./deck";
-import type { DecideQuery } from "./decide";
+import { matchModeOf, type DecideQuery, type MatchMode, type TagField } from "./decide";
+import { parseFallback } from "./decide-fallback";
+import { labelOf } from "./labels";
 import { searchableOnSwiggy } from "./swiggyTerms";
 
 // ---------------------------------------------------------------------------
@@ -15,7 +18,8 @@ import { searchableOnSwiggy } from "./swiggyTerms";
 // the over-promise this editor exists to remove.
 // ---------------------------------------------------------------------------
 
-export type TagField = "cuisines" | "staples" | "types" | "vibes" | "practical" | "occasions";
+export type { TagField };
+export { labelOf };
 
 export interface TagGroup {
   field: TagField;
@@ -37,14 +41,14 @@ export const TAG_GROUPS: TagGroup[] = [
   },
   {
     field: "staples",
-    title: "Dish",
+    title: "Dishes & drinks",
     short: ["biryani", "pizza", "burger", "dosa", "momos"],
     all: TAG_OPTIONS.staple,
   },
   {
     field: "types",
     title: "Kind of place",
-    short: ["café", "dessert", "street-food", "bar", "restaurant"],
+    short: ["café", "restaurant", "bar", "pub", "dessert"],
     all: TAG_OPTIONS.type,
   },
   {
@@ -56,40 +60,22 @@ export const TAG_GROUPS: TagGroup[] = [
   {
     field: "practical",
     title: "Practical",
-    short: ["vegetarian", "groups", "pet-friendly", "late-night", "parking"],
+    short: ["pure-veg", "veg-options", "parking", "live-music", "groups"],
     all: TAG_OPTIONS.practical,
   },
   {
     field: "occasions",
-    title: "Occasion",
-    short: ["date", "friends", "family", "solo", "work"],
+    title: "Good for",
+    short: ["date", "friends", "family", "cousins", "work"],
     all: TAG_OPTIONS.occasion,
   },
 ];
 
-// Human labels. The stored values stay kebab-case (they are the tag vocabulary
-// on every saved place); only the chip text changes.
-const LABELS: Record<string, string> = {
-  "north-indian": "North Indian",
-  "south-indian": "South Indian",
-  "street-food": "Street food",
-  "park-garden": "Park or garden",
-  lively: "Live music",
-  outdoor: "Outdoor seating",
-  "fine-dining": "Fine dining",
-  vegetarian: "Pure veg",
-  "vegan-options": "Vegan options",
-  "reservation-needed": "Needs booking",
-  "pet-friendly": "Pet friendly",
-  "late-night": "Late night",
-  groups: "Big groups",
-  instagrammable: "Photogenic",
-};
-
-export function labelOf(value: string): string {
-  if (LABELS[value]) return LABELS[value];
-  const s = value.replace(/-/g, " ");
-  return s.charAt(0).toUpperCase() + s.slice(1);
+// The tag a typed one already is ("Craft beer", "late night"), so adding it by
+// hand never makes a twin.
+export function knownTag(ns: TagNamespace, typed: string): string | undefined {
+  const flat = (s: string) => s.trim().toLowerCase().replace(/[\s-]+/g, " ");
+  return TAG_OPTIONS[ns].find((v) => flat(v) === flat(typed) || flat(labelOf(v)) === flat(typed));
 }
 
 // What a group may offer on this deck. Saved and Both offer the whole tag
@@ -123,6 +109,8 @@ export function suggest(
   text: string,
   source: DeckSource,
   areas: string[],
+  // Tags of your own that are on your places ("burmese").
+  own: { field: TagField; value: string }[] = [],
   limit = 8
 ): Suggestion[] {
   const q = text.trim().toLowerCase();
@@ -145,15 +133,24 @@ export function suggest(
       if (hit(label, v)) out.push({ kind: "tag", field: g.field, value: v, label, group: g.title });
     }
   }
+  if (source !== "new") {
+    for (const { field, value } of own) {
+      const g = TAG_GROUPS.find((x) => x.field === field)!;
+      const label = labelOf(value);
+      if (!g.all.includes(value) && hit(label, value)) out.push({ kind: "tag", field, value, label, group: g.title });
+    }
+  }
   const trimmed = out.slice(0, limit);
   const typed = text.trim();
   // Only when no area this deck knows matched — otherwise "kor" would offer
   // "Use “kor” as the area" right under Koramangala.
   const knownArea = out.some((s) => s.kind === "area");
+  // Nor for one of our own words this deck can't search ("cozy" on New).
+  const ourWord = TAG_GROUPS.some((g) => g.all.some((v) => hit(labelOf(v), v)));
   // And only for something shaped like a place name — a few words, no commas.
   // "cheap biryani, not a bar" is a sentence for Ask, not a locality.
   const placeShaped = /^[\p{L}\p{N} .'-]+$/u.test(typed) && typed.split(/\s+/).length <= 3;
-  if (typed.length >= 3 && !knownArea && placeShaped) {
+  if (typed.length >= 3 && !knownArea && !ourWord && placeShaped) {
     trimmed.push({ kind: "area", value: typed, label: `Use “${typed}” as the area`, group: "Area" });
   }
   return trimmed;
@@ -171,6 +168,8 @@ export type Filters = {
   maxBudget: number | null;
   minRating: number | null;
   openNow: boolean;
+  // "Either" or "Both" per group, once someone has chosen (matchModeOf otherwise).
+  match?: DecideQuery["match"];
 } & Record<TagField, string[]>;
 
 export const EMPTY_FILTERS: Filters = {
@@ -190,7 +189,12 @@ export const EMPTY_FILTERS: Filters = {
 export function buildQuery(f: Filters): DecideQuery {
   const q: DecideQuery = { lifecycle: f.lifecycle };
   if (f.openNow) q.openNow = true;
-  for (const g of TAG_GROUPS) if (f[g.field].length) q[g.field] = [...f[g.field]];
+  for (const g of TAG_GROUPS) {
+    const picked = f[g.field];
+    if (picked.length) q[g.field] = [...picked];
+    const mode = f.match?.[g.field];
+    if (mode && picked.length > 1) q.match = { ...q.match, [g.field]: mode };
+  }
   if (f.area) q.area = f.area;
   if (f.maxBudget != null) q.maxBudget = f.maxBudget;
   if (f.minRating != null) q.minRating = f.minRating;
@@ -208,7 +212,8 @@ export const LIFECYCLES: { value: Lifecycle; label: string }[] = [
 ];
 
 // Every pick as a removable chip, in reading order — the deck's applied row.
-export type Applied = { key: string; label: string; remove: (f: Filters) => Filters };
+// `join` is the word between this pick and the one before it in its group.
+export type Applied = { key: string; label: string; join?: "or" | "and"; remove: (f: Filters) => Filters };
 
 export function appliedOf(f: Filters): Applied[] {
   const out: Applied[] = [];
@@ -221,8 +226,10 @@ export function appliedOf(f: Filters): Applied[] {
   }
   if (f.area) out.push({ key: "area", label: f.area, remove: (x) => ({ ...x, area: "" }) });
   for (const g of TAG_GROUPS) {
-    for (const v of f[g.field]) {
+    const join = matchModeOf(f.match, g.field) === "all" ? "and" : "or";
+    for (const [i, v] of f[g.field].entries()) {
       out.push({
+        ...(i ? { join } : {}),
         key: `${g.field}:${v}`,
         label: labelOf(v),
         remove: (x) => ({ ...x, [g.field]: x[g.field].filter((y) => y !== v) }),
@@ -261,6 +268,33 @@ export function searchablePicks(f: Filters): number {
   return TAG_GROUPS.reduce((n, g) => n + f[g.field].filter((v) => searchableOnSwiggy(g.field, v)).length, 0);
 }
 
+const FIELD_OF: Record<TagNamespace, TagField> = {
+  type: "types",
+  cuisine: "cuisines",
+  staple: "staples",
+  occasion: "occasions",
+  vibe: "vibes",
+  practical: "practical",
+};
+
+// Every tag these places carry, once each.
+export function tagsOn(places: Place[]): { field: TagField; value: string }[] {
+  const seen = new Map<string, { field: TagField; value: string }>();
+  for (const p of places) {
+    for (const t of p.tags) seen.set(`${t.namespace}:${t.value}`, { field: FIELD_OF[t.namespace], value: t.value });
+  }
+  return [...seen.values()];
+}
+
+// "Italian or Japanese · Rooftop", for the line that says what is filtering.
+export function describe(applied: Applied[]): string {
+  return applied.map((a, i) => (i ? (a.join ? ` ${a.join} ` : " · ") : "") + a.label).join("");
+}
+
+export function setMatch(f: Filters, field: TagField, mode: MatchMode): Filters {
+  return { ...f, match: { ...f.match, [field]: mode } };
+}
+
 export function toggleTag(f: Filters, field: TagField, value: string): Filters {
   const has = f[field].includes(value);
   return { ...f, [field]: has ? f[field].filter((v) => v !== value) : [...f[field], value] };
@@ -295,15 +329,30 @@ export type AskExtras = {
   | "excludePractical"
 >;
 
+// Whether the sentence joins two values of THIS group with "or": in "Italian or
+// Japanese, pure veg with parking" only the cuisines are a choice.
+function saysEither(said: string, field: TagField): boolean {
+  return said
+    .replace(/,\s*(?=or\b)/gi, " ")
+    .split(/[,;]|\b(?:and|with|but)\b/i)
+    .some((part) => /\b(or|either)\b/i.test(part) && (parseFallback(part)[field]?.length ?? 0) > 1);
+}
+
 // What an ask understood, as picks. A group the ask named is replaced by what
 // it named ("italian" after "north indian" means italian); a group it didn't
 // name keeps your picks.
 export function fromAsk(f: Filters, q: DecideQuery, said: string): { filters: Filters; extras: AskExtras } {
   const filters: Filters = { ...f };
+  const match = { ...f.match };
   for (const g of TAG_GROUPS) {
     const v = q[g.field];
-    if (v?.length) filters[g.field] = [...new Set(v)];
+    if (!v?.length) continue;
+    filters[g.field] = [...new Set(v)];
+    delete match[g.field];
+    // "Pure veg or live music" means either one will do.
+    if (v.length > 1 && saysEither(said, g.field)) match[g.field] = "any";
   }
+  filters.match = match;
   if (q.area) filters.area = q.area;
   if (q.maxBudget != null) filters.maxBudget = q.maxBudget;
   if (q.minRating != null) filters.minRating = q.minRating;

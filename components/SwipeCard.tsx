@@ -1,5 +1,6 @@
 "use client";
 
+import { labelOf } from "@/lib/filterVocab";
 import { useState, type CSSProperties } from "react";
 import {
   Star,
@@ -93,7 +94,7 @@ function savedView(place: Place, reasons: string[], distanceKm: number | null): 
   const meta = stateMeta(place);
   const chips = place.tags
     .filter((t) => t.namespace === "cuisine" || t.namespace === "staple")
-    .map((t) => t.value);
+    .map((t) => labelOf(t.value));
   const open = reasons.includes("Open now") ? true : null;
   return {
     name: place.name,
@@ -259,14 +260,14 @@ function Chips({ values }: { values: string[] }) {
       {values.map((v) => (
         <span
           key={v}
-          className="px-2.5 py-[5px] text-[12px] capitalize"
+          className="px-2.5 py-[5px] text-[12px]"
           style={{
             borderRadius: "var(--radius-chip)",
             background: "rgba(255,255,255,0.09)",
             color: "var(--text-primary)",
           }}
         >
-          {v}
+          {labelOf(v)}
         </span>
       ))}
     </div>
@@ -311,7 +312,7 @@ function SavedBody({
   onOpenDetails: () => void;
 }) {
   const visit = lastNotedVisit(place.visits);
-  const tags = place.tags.map((t) => t.value);
+  const tags = place.tags.map((t) => labelOf(t.value));
   const hasStory = Boolean(place.notes.trim() || visit);
 
   return (
@@ -715,14 +716,14 @@ export default function SwipeCard({
               {(v.reasons.length > 0 ? v.reasons : v.chips.slice(0, 3)).map((r) => (
                 <span
                   key={r}
-                  className="px-2 py-[3px] text-[11px] capitalize"
+                  className="px-2 py-[3px] text-[11px]"
                   style={{
                     borderRadius: "var(--radius-chip)",
                     background: "rgba(255,255,255,0.14)",
                     color: "rgba(255,255,255,0.92)",
                   }}
                 >
-                  {r}
+                  {labelOf(r)}
                 </span>
               ))}
             </div>

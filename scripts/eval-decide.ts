@@ -74,7 +74,10 @@ const CASES: Case[] = [
   { prompt: "solo lunch", expect: { occasions: ["solo"] } },
   { prompt: "an instagrammable cozy spot", expect: { vibes: ["instagrammable", "cozy"] } },
   { prompt: "outdoor seating", expect: { vibes: ["outdoor"] } },
-  { prompt: "vegetarian friendly", expect: { practical: ["vegetarian"] } },
+  { prompt: "vegetarian friendly", expect: { practical: ["veg-options"] } },
+  { prompt: "pure veg place with parking", expect: { practical: ["pure-veg", "parking"] } },
+  { prompt: "a pub with live music", expect: { types: ["pub"], practical: ["live-music"] } },
+  { prompt: "craft beer with my cousins", expect: { staples: ["craft-beer"], occasions: ["cousins"] } },
   { prompt: "vegan options please", expect: { practical: ["vegan-options"] } },
   { prompt: "good for big groups with parking", expect: { practical: ["groups", "parking"] } },
   { prompt: "pet friendly place", expect: { practical: ["pet-friendly"] } },
@@ -101,7 +104,7 @@ const CASES: Case[] = [
   },
   {
     prompt: "veg friendly rooftop for friends, not too pricey",
-    expect: { practical: ["vegetarian"], vibes: ["rooftop"], occasions: ["friends"], excludeVibes: ["fine-dining"] },
+    expect: { practical: ["veg-options"], vibes: ["rooftop"], occasions: ["friends"], excludeVibes: ["fine-dining"] },
   },
   {
     // vocab-free / out of scope — should stay valid + minimal, not hallucinate.

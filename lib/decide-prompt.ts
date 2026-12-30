@@ -126,7 +126,7 @@ const FEW_SHOTS: { in: string; out: DecideQuery }[] = [
       intent: "Veg family, no bars",
       lifecycle: "any",
       occasions: ["family"],
-      practical: ["vegetarian"],
+      practical: ["veg-options"],
       excludeTypes: ["bar"],
     },
   },
@@ -182,6 +182,9 @@ ${VOCAB}
 RULES
 - Positive fields (types, cuisines, staples, occasions, vibes, practical): what they DO want.
 - staples: the specific dish they're craving when it's in the vocabulary ("just pizza", "want a burger", "biryani tonight", "in the mood for dosa"). A staple is the dish, distinct from cuisine (an italian place can be a pizza staple). If the craved dish is NOT in the staple vocabulary, put it in keywords instead. Never invent a staple value.
+- practical "pure-veg" ONLY when they say pure veg / fully vegetarian / satvik / jain; a plain "veg" or "vegetarian" ask is "veg-options".
+- types: "pub" for pub / brewery / taproom; "bar" for bar / cocktail bar.
+- vibe "lively" is a loud, busy room; practical "live-music" is music being played.
 - Negation → exclude, never invert. "not italian" / "no bars" / "nothing fancy" go in excludeCuisines / excludeTypes / excludeVibes. NEVER put a negated term in a positive field.
 - Never place the same value in both a positive and its exclude field.
 - lifecycle: "watchlist" if they want somewhere new/untried; "visited" for a place they've already been; "favorites" for go-to/loved/usual spots; else "any".

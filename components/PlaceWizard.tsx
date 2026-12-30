@@ -11,12 +11,13 @@ import {
 } from "lucide-react";
 import {
   usePlace,
+  usePlaces,
   saveVisit,
   useCustomTags,
   normalizeTag,
 } from "@/lib/store";
 import {
-  TAG_OPTIONS,
+  NAMESPACE_LABELS,
   RATING_LABELS,
   dimensionsFor,
   namespacesFor,
@@ -26,6 +27,8 @@ import {
   type RatingDimension,
 } from "@/lib/types";
 import { resizeImage } from "@/lib/image";
+import { hasPerson, pastCompany, togglePerson } from "@/lib/people";
+import TagChips from "./TagChips";
 
 // The guided, one-question-at-a-time form for logging a visit — the
 // watchlist → visited transition (when → … → photos). A fresh watchlist
@@ -87,6 +90,7 @@ export default function PlaceWizard({
     if (gone) closeGone();
   }, [gone]);
   const customTags = useCustomTags();
+  const company = pastCompany(usePlaces());
   const uploadRef = useRef<HTMLInputElement>(null);
   const cameraRef = useRef<HTMLInputElement>(null);
 
@@ -312,11 +316,12 @@ export default function PlaceWizard({
                 {namespacesFor(draftTags).map((ns) => (
                   <div key={ns}>
                     <p className="mb-2 text-[11px] font-bold uppercase tracking-[0.07em]" style={{ color: "var(--text-tertiary)" }}>
-                      {ns}
+                      {NAMESPACE_LABELS[ns]}
                     </p>
-                    <ChipMulti
-                      options={Array.from(new Set([...TAG_OPTIONS[ns], ...customTags[ns], ...draftTags.filter((t) => t.namespace === ns).map((t) => t.value)]))}
-                      isOn={(v) => tagOn(ns, v)}
+                    <TagChips
+                      ns={ns}
+                      tags={draftTags}
+                      custom={customTags[ns]}
                       onToggle={(v) => toggleTag(ns, v)}
                       onAdd={(raw) => {
                         const v = normalizeTag(raw);
@@ -333,18 +338,44 @@ export default function PlaceWizard({
             )}
 
             {key === "who" && (
-              <input
-                autoFocus
-                value={vWho}
-                onChange={(e) => setVWho(e.target.value)}
-                placeholder="e.g. Aisha, the usual crew…"
-                className="input-dark w-full"
-              />
+              <>
+                {company.length > 0 && (
+                  <div className="mb-4 flex flex-wrap gap-2">
+                    {company.map((name) => {
+                      const on = hasPerson(vWho, name);
+                      return (
+                        <button
+                          key={name}
+                          onClick={() => setVWho((who) => togglePerson(who, name))}
+                          aria-pressed={on}
+                          className="press inline-flex min-h-[40px] max-w-full items-center gap-1.5 px-3.5 text-[13.5px] font-medium transition-colors"
+                          style={{
+                            borderRadius: "var(--radius-chip)",
+                            background: on ? "oklch(0.97 0 0)" : "rgba(255,255,255,0.07)",
+                            color: on ? "oklch(0.16 0.006 260)" : "var(--text-secondary)",
+                          }}
+                        >
+                          {on && <Check size={12} strokeWidth={3} />}
+                          <span className="truncate">{name}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+                <input
+                  autoFocus={company.length === 0}
+                  value={vWho}
+                  onChange={(e) => setVWho(e.target.value)}
+                  aria-label="Who was with you"
+                  placeholder={company.length ? "Someone else…" : "e.g. Aisha, the usual crew…"}
+                  className="input-dark w-full"
+                />
+              </>
             )}
 
             {key === "rating" && (
               <div>
-                <Stars value={vRating} onSet={setVRating} size={38} />
+                <Stars value={vRating} onSet={(n) => setVRating(n === vRating ? null : n)} size={38} />
 
                 <div className="mt-6 border-t pt-4" style={{ borderColor: "var(--ink-line)" }}>
                   <p className="mb-3 text-[11px] font-semibold uppercase tracking-[0.07em]" style={{ color: "var(--text-tertiary)" }}>
@@ -358,7 +389,13 @@ export default function PlaceWizard({
                         </span>
                         <Stars
                           value={subRatings[dim] ?? place.ratings?.[dim] ?? null}
-                          onSet={(n) => setSubRatings((s) => ({ ...s, [dim]: n }))}
+                          // A second tap takes this visit's answer back.
+                          onSet={(n) => setSubRatings((s) => {
+                            const next = { ...s };
+                            if (s[dim] === n) delete next[dim];
+                            else next[dim] = n;
+                            return next;
+                          })}
                           size={22}
                         />
                       </div>
@@ -502,81 +539,6 @@ export default function PlaceWizard({
           </div>
         </div>
       </div>
-    </div>
-  );
-}
-
-// Selectable chip grid + inline "add" that persists a new value (neutral, never
-// a state/accent hue — a tag is not a state).
-function ChipMulti({
-  options,
-  isOn,
-  onToggle,
-  onAdd,
-}: {
-  options: string[];
-  isOn: (v: string) => boolean;
-  onToggle: (v: string) => void;
-  onAdd: (v: string) => void;
-}) {
-  const [adding, setAdding] = useState(false);
-  const [val, setVal] = useState("");
-  const commit = () => {
-    const v = val.trim();
-    if (v) onAdd(v);
-    setVal("");
-    setAdding(false);
-  };
-  return (
-    <div className="flex flex-wrap gap-2">
-      {options.map((v) => {
-        const on = isOn(v);
-        return (
-          <button
-            key={v}
-            onClick={() => onToggle(v)}
-            className="press inline-flex items-center gap-1.5 px-3.5 py-2 text-[13.5px] font-medium transition-colors"
-            style={{
-              borderRadius: "var(--radius-chip)",
-              background: on ? "oklch(0.97 0 0)" : "var(--bg-elevated)",
-              color: on ? "oklch(0.16 0.006 260)" : "var(--text-secondary)",
-              border: `1px solid ${on ? "oklch(0.97 0 0)" : "var(--border)"}`,
-            }}
-          >
-            {on && <Check size={12} strokeWidth={3} />}
-            {v}
-          </button>
-        );
-      })}
-      {adding ? (
-        <input
-          autoFocus
-          value={val}
-          onChange={(e) => setVal(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") { e.preventDefault(); commit(); }
-            if (e.key === "Escape") { e.stopPropagation(); setVal(""); setAdding(false); }
-          }}
-          onBlur={commit}
-          placeholder="new tag"
-          className="px-3.5 py-2 text-[13.5px] outline-none"
-          style={{
-            width: 112,
-            borderRadius: "var(--radius-chip)",
-            background: "var(--bg-elevated)",
-            color: "var(--text-primary)",
-            border: "1px solid var(--border-strong)",
-          }}
-        />
-      ) : (
-        <button
-          onClick={() => setAdding(true)}
-          className="press inline-flex items-center gap-1 px-3.5 py-2 text-[13.5px] font-semibold"
-          style={{ borderRadius: "var(--radius-chip)", background: "transparent", color: "var(--text-secondary)", border: "1px dashed var(--border-strong)" }}
-        >
-          + add
-        </button>
-      )}
     </div>
   );
 }

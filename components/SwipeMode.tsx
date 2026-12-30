@@ -1103,6 +1103,7 @@ export default function SwipeMode({
               className="press flex min-h-[32px] shrink-0 items-center gap-1 pl-3 pr-2.5 text-[12.5px] font-semibold"
               style={{ borderRadius: "var(--radius-chip)", background: "oklch(0.97 0 0)", color: "oklch(0.16 0.006 260)" }}
             >
+              {a.join && <span className="font-normal" style={{ opacity: 0.6 }}>{a.join}</span>}
               {a.label}
               <X size={12} strokeWidth={2.5} />
             </button>

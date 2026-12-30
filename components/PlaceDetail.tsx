@@ -1,5 +1,6 @@
 "use client";
 
+import { labelOf } from "@/lib/filterVocab";
 import { useEffect, useState } from "react";
 import {
   X, Navigation, Heart, Ban, Star, Plus, Trash2, MapPinOff, Check, Clapperboard, Pencil,
@@ -8,11 +9,12 @@ import {
   usePlace, updatePlace, toggleFavorite, toggleNeverAgain, setTags, removePhoto,
   removePlace, useCustomTags, addCustomTag,
 } from "@/lib/store";
-import { TAG_OPTIONS, NAMESPACE_LABELS, namespacesFor, type TagNamespace, type Tag } from "@/lib/types";
+import { NAMESPACE_LABELS, namespacesFor, type TagNamespace, type Tag } from "@/lib/types";
 import { directionsUrl, relativeDate, photosSorted } from "@/lib/format";
 import PlaceWizard from "./PlaceWizard";
 import PhotoViewer from "./PhotoViewer";
 import PhotoStrip, { useAddPhotos } from "./PhotoStrip";
+import TagChips from "./TagChips";
 import SharePlaceButton from "./SharePlaceButton";
 import { useSheetDrag } from "./useSheetDrag";
 import { PoweredBySwiggy } from "./PoweredBySwiggy";
@@ -234,7 +236,7 @@ export default function PlaceDetail({ id, onClose }: { id: string | null; onClos
             <div className="flex flex-wrap items-center gap-1.5">
               {place.tags.map((t) => (
                 <span key={t.namespace + t.value} className="px-3 py-[6px] text-[12.5px]" style={TAG_CHIP}>
-                  {t.value}
+                  {labelOf(t.value)}
                 </span>
               ))}
               <button
@@ -249,25 +251,52 @@ export default function PlaceDetail({ id, onClose }: { id: string | null; onClos
                 )}
               </button>
             </div>
+            {hasTag({ namespace: "practical", value: "vegetarian" }) && (
+              <div className="mt-3 flex flex-wrap items-center gap-1.5 text-[13px]" style={{ color: "var(--text-secondary)" }}>
+                <span className="mr-1">Is this one pure veg?</span>
+                {[
+                  { value: "pure-veg", label: "Yes" },
+                  { value: "veg-options", label: "No, some options" },
+                ].map((o) => (
+                  <button
+                    key={o.value}
+                    onClick={() =>
+                      setTags(place.id, [
+                        ...place.tags.filter((t) => t.namespace !== "practical" || !["vegetarian", "pure-veg", "veg-options"].includes(t.value)),
+                        { namespace: "practical", value: o.value },
+                      ])
+                    }
+                    className="press min-h-[36px] px-3 text-[12.5px] font-semibold"
+                    style={{ borderRadius: "var(--radius-chip)", border: "1px solid var(--border-strong)", color: "var(--text-primary)" }}
+                  >
+                    {o.label}
+                  </button>
+                ))}
+              </div>
+            )}
             {editingTags && (
               <div className="mt-4 flex flex-col gap-3.5">
                 {/* Same rule the visit form uses: a viewpoint has no cuisine
                     and no staple dish, so it isn't asked for one. Tag a place
                     café or restaurant and both rows come back. */}
                 {namespacesFor(place.tags).map((ns) => {
-                  const options = Array.from(new Set([...TAG_OPTIONS[ns], ...customTags[ns]]));
                   return (
-                    <TagGroup
-                      key={ns}
-                      label={NAMESPACE_LABELS[ns]}
-                      options={options}
-                      isOn={(value) => hasTag({ namespace: ns, value })}
-                      onToggle={(value) => toggleTag(ns, value)}
-                      onAdd={(raw) => {
-                        const value = addCustomTag(ns, raw);
-                        if (value && !hasTag({ namespace: ns, value })) toggleTag(ns, value);
-                      }}
-                    />
+                    <div key={ns}>
+                      <p className="mb-2 text-[12.5px] font-medium" style={{ color: "var(--text-tertiary)" }}>
+                        {NAMESPACE_LABELS[ns]}
+                      </p>
+                      <TagChips
+                        compact
+                        ns={ns}
+                        tags={place.tags}
+                        custom={customTags[ns]}
+                        onToggle={(value) => toggleTag(ns, value)}
+                        onAdd={(raw) => {
+                          const value = addCustomTag(ns, raw);
+                          if (value && !hasTag({ namespace: ns, value })) toggleTag(ns, value);
+                        }}
+                      />
+                    </div>
                   );
                 })}
               </div>
@@ -388,87 +417,3 @@ function Stars({ value, onSet }: { value: number | null; onSet: (n: number) => v
   );
 }
 
-// A tag namespace: selectable chips + an inline "add" that persists a new value.
-function TagGroup({
-  label,
-  options,
-  isOn,
-  onToggle,
-  onAdd,
-}: {
-  label: string;
-  options: string[];
-  isOn: (v: string) => boolean;
-  onToggle: (v: string) => void;
-  onAdd: (v: string) => void;
-}) {
-  const [adding, setAdding] = useState(false);
-  const [val, setVal] = useState("");
-  const commit = () => {
-    const v = val.trim();
-    if (v) onAdd(v);
-    setVal("");
-    setAdding(false);
-  };
-  return (
-    <div>
-      <p className="mb-2 text-[12.5px] font-medium" style={{ color: "var(--text-tertiary)" }}>
-        {label}
-      </p>
-      <div className="flex flex-wrap gap-1.5">
-        {options.map((value) => {
-          const on = isOn(value);
-          return (
-            <button
-              key={value}
-              onClick={() => onToggle(value)}
-              className="press inline-flex items-center gap-1 px-3 py-[7px] text-[12px] font-medium transition-colors"
-              style={{
-                // tags are NEUTRAL, never a state/accent hue (tag ≠ state)
-                borderRadius: "var(--radius-chip)",
-                background: on ? "oklch(0.97 0 0)" : "rgba(255,255,255,0.07)",
-                color: on ? "oklch(0.16 0.006 260)" : "var(--text-secondary)",
-              }}
-            >
-              {on && <Check size={11} strokeWidth={3} />}
-              {value}
-            </button>
-          );
-        })}
-        {adding ? (
-          <input
-            autoFocus
-            value={val}
-            onChange={(e) => setVal(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") commit();
-              if (e.key === "Escape") {
-                e.stopPropagation();
-                setVal("");
-                setAdding(false);
-              }
-            }}
-            onBlur={commit}
-            placeholder="new tag"
-            className="px-3 py-[7px] text-[12px] outline-none"
-            style={{
-              width: 100,
-              borderRadius: "var(--radius-chip)",
-              background: "rgba(255,255,255,0.07)",
-              color: "var(--text-primary)",
-              border: "1px solid var(--border-strong)",
-            }}
-          />
-        ) : (
-          <button
-            onClick={() => setAdding(true)}
-            className="press inline-flex items-center gap-1 px-3 py-[7px] text-[12px] font-semibold"
-            style={{ borderRadius: "var(--radius-chip)", border: "1px solid var(--border-strong)", color: "var(--text-secondary)" }}
-          >
-            <Plus size={12} strokeWidth={2.5} /> add
-          </button>
-        )}
-      </div>
-    </div>
-  );
-}

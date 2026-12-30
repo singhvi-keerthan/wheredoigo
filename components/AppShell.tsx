@@ -936,6 +936,12 @@ export default function AppShell() {
 
       <AskSheet
         open={askOpen}
+        active={!!askQuery}
+        onClear={() => {
+          setAskQuery(null);
+          setAskSaid("");
+          hours.check(null);
+        }}
         onClose={() => setAskOpen(false)}
         onApply={(q, said) => {
           checkHours(q, filter);

@@ -1,3 +1,4 @@
+import { labelOf } from "./labels";
 import type { Place, TagNamespace, RatingDimension } from "./types";
 import { leadRating } from "./format";
 import { distanceKm } from "./geo";
@@ -13,6 +14,15 @@ import { hasWord, visitNoteTexts } from "./words";
 // lands here as a structured DecideQuery and the ranking stays local + honest.
 // ---------------------------------------------------------------------------
 
+export type TagField = "types" | "cuisines" | "staples" | "occasions" | "vibes" | "practical";
+export type MatchMode = "any" | "all";
+
+// Parking and pure veg are both needed, so facts about a place default to all.
+// Two cuisines, dishes or moods are usually alternatives.
+export function matchModeOf(match: DecideQuery["match"], field: TagField): MatchMode {
+  return match?.[field] ?? (field === "practical" ? "all" : "any");
+}
+
 export interface DecideQuery {
   intent?: string; // freeform label, for display only
   lifecycle?: "any" | "watchlist" | "visited" | "favorites";
@@ -22,6 +32,9 @@ export interface DecideQuery {
   occasions?: string[];
   vibes?: string[];
   practical?: string[];
+  // Whether a place must answer every value named in a group ("all") or just one
+  // ("any"). Unset falls back to matchModeOf.
+  match?: Partial<Record<TagField, MatchMode>>;
   // Hard negatives — "no bars", "not italian", "nothing too fancy". A place is
   // dropped entirely if it carries any excluded tag value. Kept namespace-parallel
   // to the positive fields so the model (and sanitizer) can mirror them 1:1.
@@ -165,12 +178,12 @@ function tagValues(p: Place, ns: TagNamespace): string[] {
 // map agree on what a place IS. Tags remain the strongest evidence; Google's
 // raw types and the place's own words fill the gaps that made this return a
 // flat "no" for every unhand-tagged place.
-function preference(p: Place, ns: TagNamespace, wanted?: string[]): Verdict {
+function preference(p: Place, ns: TagNamespace, wanted: string[] | undefined, every: boolean): Verdict {
   if (!wanted || wanted.length === 0) return null;
-  return facetVerdict(p, ns, wanted);
+  return facetVerdict(p, ns, wanted, every);
 }
 
-const PREFS: { ns: TagNamespace; key: keyof DecideQuery }[] = [
+const PREFS: { ns: TagNamespace; key: TagField }[] = [
   { ns: "type", key: "types" },
   { ns: "cuisine", key: "cuisines" },
   { ns: "staple", key: "staples" },
@@ -202,7 +215,7 @@ const EXCLUDES: { ns: TagNamespace; key: keyof DecideQuery }[] = [
 // "italian" cannot come to mean one thing on one surface and another elsewhere.
 // Only namespaces the ask actually named are gated; keywords stay soft, because
 // a hard gate on a free-text term would empty the map on any unusual word.
-const POSITIVES: { ns: TagNamespace; key: keyof DecideQuery }[] = [
+const POSITIVES: { ns: TagNamespace; key: TagField }[] = [
   { ns: "type", key: "types" },
   { ns: "cuisine", key: "cuisines" },
   { ns: "staple", key: "staples" },
@@ -250,7 +263,9 @@ export function narrowToAsk(
   const asked = askedNamespaces(query);
   if (Object.keys(asked).length === 0) return { places: ranked, confident: true };
 
-  const scored = ranked.map((p) => ({ p, s: scoreFacets(p, asked) }));
+  const fieldOf = new Map(POSITIVES.map(({ ns, key }) => [ns, key]));
+  const every = (ns: TagNamespace) => matchModeOf(query.match, fieldOf.get(ns)!) === "all";
+  const scored = ranked.map((p) => ({ p, s: scoreFacets(p, asked, every) }));
   const confident = scored.filter((x) => x.s.contradicted === 0 && x.s.matched === x.s.asked);
   if (confident.length) return { places: confident.map((x) => x.p), confident: true };
 
@@ -365,14 +380,17 @@ export function rankPlaces(
     // Preference matches (soft but strong — set chips steer, don't hard-filter).
     for (const { ns, key } of PREFS) {
       const want = query[key] as string[] | undefined;
-      const m = preference(p, ns, want);
+      const m = preference(p, ns, want, matchModeOf(query.match, key) === "all");
       if (m === true) {
         score += 18;
         // Name the value that ACTUALLY matched, whichever evidence found it.
         // Falling back to want[0] made a place matched on "kimchi and bibimbap"
         // report "Good for japanese" when the ask was ["japanese","korean"].
-        const hit = want ? matchedValue(p, ns, want) : null;
-        if (hit && reasons.length < 3) reasons.push(`Good for ${hit}`);
+        const every = matchModeOf(query.match, key) === "all";
+        const hits = !want ? [] : every ? want : [matchedValue(p, ns, want)].filter((v) => v !== null);
+        for (const hit of hits) {
+          if (reasons.length < 3) reasons.push(ns === "occasion" ? `Good for ${labelOf(hit).toLowerCase()}` : labelOf(hit));
+        }
       } else if (m === false) {
         score -= 10;
       } else if (want?.length) {

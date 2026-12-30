@@ -1,5 +1,6 @@
 "use client";
 
+import { labelOf } from "@/lib/filterVocab";
 import { useState } from "react";
 import { Navigation, X, ChevronRight, Check, Ban, Trash2 } from "lucide-react";
 import { type Place } from "@/lib/types";
@@ -88,7 +89,7 @@ export default function PlaceCard({
         <div className="mt-3 flex flex-wrap gap-1.5">
           {place.tags.slice(0, 5).map((t) => (
             <span key={t.namespace + t.value} className="px-2.5 py-[4px] text-[11.5px]" style={TAG_CHIP}>
-              {t.value}
+              {labelOf(t.value)}
             </span>
           ))}
           {place.tags.length > 5 && (

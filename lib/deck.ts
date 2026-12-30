@@ -2,6 +2,7 @@ import type { Place } from "./types";
 import type { SwiggyRestaurant } from "./swiggy";
 import {
   areaMatches,
+  narrowToAsk,
   rankPlaces,
   FALLBACK_REASON,
   UNRATED_SAVED_SCORE,
@@ -10,7 +11,7 @@ import {
 import { distanceKm, parseDistanceKm } from "./geo";
 import { leadRating } from "./format";
 import { hasWord } from "./words";
-import { facetsFor } from "./swiggyTerms";
+import { facetsFor, termGroups } from "./swiggyTerms";
 import {
   newSwipeAffinity,
   newSwipeAttributeKeys,
@@ -264,7 +265,7 @@ function rankNew(
   q: DecideQuery,
   memory: NewSwipeMemory,
   fallbackKm: number | undefined,
-  terms: string[],
+  groups: string[][],
   hit: string[],
   facet: string[] = []
 ): Extract<DeckCard, { kind: "new" }> {
@@ -273,9 +274,12 @@ function rankNew(
   // at least says why it is there. A full match names the terms; a partial one
   // names what is UNCONFIRMED — not "not": the Rooftop search simply did not
   // list it, and its own text did not say North Indian either.
-  if (terms.length >= 1) {
-    const missing = terms.filter((t) => !hit.includes(t));
-    addReason(reasons, missing.length === 0 ? terms.join(" + ") : `${missing.join(" & ")} unconfirmed`);
+  if (groups.length >= 1) {
+    const missing = groups.filter((g) => !g.some((t) => hit.includes(t)));
+    addReason(
+      reasons,
+      (missing.length === 0 ? hit.join(" + ") : `${missing.map((g) => g.join(" or ")).join(" & ")} unconfirmed`).replace(/^./, (c) => c.toUpperCase())
+    );
   }
   // Then the facets that confirmed it (lib/swiggyTerms.ts) — the evidence the
   // ask's own tag could not give.
@@ -364,7 +368,13 @@ function rankSaved(
   anchor: DeckAnchor | undefined,
   openPlaceIds?: ReadonlySet<string>
 ): Extract<DeckCard, { kind: "saved" }>[] {
+  // Picked chips decide which places are in the deck, exactly as they do on the
+  // map (narrowToAsk). When nothing is confirmed, the closest ones are dealt and
+  // each says so.
+  const fits = narrowToAsk(places, { ...query, openNow: false });
+  const kept = new Set(fits.places.map((p) => p.id));
   return rankPlaces(places, query, seed, { varietyWeight: 0, openPlaceIds })
+    .filter((r) => kept.has(r.place.id))
     .map((r) => {
       const approx = r.place.approxLocation === true;
       const measured = anchor ? distanceKm(anchor, r.place) : undefined;
@@ -381,7 +391,8 @@ function rankSaved(
       // an endorsement, and beside "Unrated" it would be an invented one. With
       // nothing left the card falls back to its cuisine chips, which claim
       // nothing.
-      const reasons = unrated ? r.reasons.filter((x) => x !== FALLBACK_REASON) : r.reasons;
+      const said = unrated ? r.reasons.filter((x) => x !== FALLBACK_REASON) : r.reasons;
+      const reasons = fits.confident ? said : ["Not sure it has everything you picked", ...said].slice(0, 3);
       return { r, score, km, reasons };
     })
     .sort((a, b) => b.score - a.score)
@@ -434,6 +445,7 @@ export function buildDeck(opts: {
   const { source, places, query, swiggy, seed, seen, newMemory = {}, anchor } = opts;
   const terms = (opts.terms ?? []).filter(Boolean);
   const facets = (opts.facets ?? []).filter(Boolean);
+  const groups = termGroups(query, terms);
   const { avoid } = facetsFor(terms);
   const unseen = (c: DeckCard) => !seen.has(c.key);
 
@@ -463,16 +475,16 @@ export function buildDeck(opts: {
           .filter((r) => !hasCuisine(r, query.excludeCuisines))
           .map((r) => ({
             r,
-            hit: terms.filter((t) => evidences(r, t)),
+            hit: [...new Set(groups.flat())].filter((t) => evidences(r, t)),
             facet: facets.filter((f) => evidences(r, f)),
             avoided: avoid.length > 0 && r.cuisines.some((c) => avoid.includes(c.toLowerCase())),
           }))
-          .filter(({ hit }) => terms.length === 0 || hit.length > 0)
+          .filter(({ r, hit }) => terms.length === 0 || hit.length > 0 || terms.some((t) => evidences(r, t)))
           .map(({ r, hit, facet, avoided }) => ({
-            card: rankNew(r, query, newMemory, fallbackKm, terms, hit, facet),
-            // How many of the asked terms it did NOT evidence: 0 is a full
+            card: rankNew(r, query, newMemory, fallbackKm, groups, hit, facet),
+            // How many of the asked groups it did NOT evidence: 0 is a full
             // match; among partials, two of three confirmed beats one.
-            tier: terms.length - hit.length,
+            tier: groups.filter((g) => !g.some((t) => hit.includes(t))).length,
             avoided,
             confirmed: facet.length,
           }))

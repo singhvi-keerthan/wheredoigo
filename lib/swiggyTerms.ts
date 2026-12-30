@@ -1,4 +1,4 @@
-import type { DecideQuery } from "./decide";
+import { matchModeOf, type DecideQuery, type TagField } from "./decide";
 
 // ---------------------------------------------------------------------------
 // The app's vocabulary → the terms Swiggy Dineout's search actually resolves.
@@ -41,6 +41,7 @@ import type { DecideQuery } from "./decide";
 const TYPE_TERMS: Record<string, string> = {
   "café": "Cafe",
   bar: "Bar",
+  pub: "Bar", // "Pub" returns two rows
   dessert: "Desserts",
   "street-food": "Street Food",
   // `restaurant` deliberately absent — every row in this catalogue is one, so
@@ -51,6 +52,8 @@ const CUISINE_TERMS: Record<string, string> = {
   italian: "Italian",
   "south-indian": "South Indian",
   "north-indian": "North Indian",
+  andhra: "South Indian",
+  kerala: "South Indian",
   japanese: "Japanese",
   chinese: "Chinese",
   thai: "Thai",
@@ -77,12 +80,14 @@ const STAPLE_TERMS: Record<string, string> = {
   momos: "Momos",
   wings: "Wings",
   shawarma: "Shawarma",
+  coffee: "Cafe",
+  "craft-beer": "Bar",
+  cocktails: "Bar",
 };
 
 const VIBE_TERMS: Record<string, string> = {
   rooftop: "Rooftop",
   outdoor: "Outdoor Seating",
-  lively: "Live Music",
   "fine-dining": "Fine Dining",
   romantic: "Romantic",
 };
@@ -93,7 +98,8 @@ const VIBE_TERMS: Record<string, string> = {
 // zero overlap with any cuisine. It narrows the pool to noise, not to places
 // open late; hours come from the details payload instead.
 const PRACTICAL_TERMS: Record<string, string> = {
-  vegetarian: "Pure Veg",
+  "pure-veg": "Pure Veg",
+  "live-music": "Live Music",
   "pet-friendly": "Pet Friendly",
   groups: "Group Dining",
 };
@@ -142,7 +148,7 @@ export function facetsFor(terms: string[]): { facets: string[]; avoid: string[] 
 // Most specific first: a dish beats a cuisine beats a kind of place beats a
 // vibe. Swiggy returns ~30 rows per term whatever it is, so the ORDER decides
 // what a small deck ends up being about.
-const SOURCES: { key: keyof DecideQuery; table: Record<string, string> }[] = [
+const SOURCES: { key: TagField; table: Record<string, string> }[] = [
   { key: "staples", table: STAPLE_TERMS },
   { key: "cuisines", table: CUISINE_TERMS },
   { key: "types", table: TYPE_TERMS },
@@ -150,6 +156,34 @@ const SOURCES: { key: keyof DecideQuery; table: Record<string, string> }[] = [
   { key: "practical", table: PRACTICAL_TERMS },
   { key: "occasions", table: OCCASION_TERMS },
 ];
+
+// Picks searched by a wider word, because Swiggy has none for them: a bar turns
+// up in the search, but only its own text can say it pours craft beer.
+const WIDER = new Set(["pub", "andhra", "kerala", "craft-beer", "cocktails"]);
+
+// The picks as requirements: a row has to answer every group, and any one term
+// answers its group. "Italian or Japanese, rooftop" is two groups. A pick Swiggy
+// has no word for (parking) stays in as itself, so the card can say it isn't
+// confirmed rather than leave it out.
+export function termGroups(query: DecideQuery, terms: string[]): string[][] {
+  const out: string[][] = [];
+  const add = (group: string[]) => {
+    const terms = [...new Set(group)];
+    if (terms.length && !out.some((g) => g.join() === terms.join())) out.push(terms);
+  };
+  for (const { key, table } of SOURCES) {
+    const mine = (query[key] ?? [])
+      // Everything on Swiggy is a restaurant. And with nothing searched for, only
+      // the picks it has no word for are left to say.
+      .filter((v) => v !== "restaurant" && (terms.length > 0 || !table[v]))
+      .map((v) => (WIDER.has(v) || !table[v] ? v.replace(/-/g, " ") : table[v]));
+    if (matchModeOf(query.match, key) === "all") mine.forEach((t) => add([t]));
+    else add(mine);
+  }
+  const wider = SOURCES.flatMap(({ key, table }) => (query[key] ?? []).filter((v) => WIDER.has(v)).map((v) => table[v]));
+  for (const t of terms) if (!wider.includes(t) && !out.some((g) => g.includes(t))) add([t]);
+  return out;
+}
 
 const MAX_TERMS = 4;
 

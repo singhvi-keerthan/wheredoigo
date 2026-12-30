@@ -18,7 +18,7 @@ const TYPE_MAP: Record<string, { ns: TagNamespace; value: string }> = {
   coffee_shop: { ns: "type", value: "café" },
   tea_house: { ns: "type", value: "café" },
   bar: { ns: "type", value: "bar" },
-  pub: { ns: "type", value: "bar" },
+  pub: { ns: "type", value: "pub" },
   wine_bar: { ns: "type", value: "bar" },
   bar_and_grill: { ns: "type", value: "bar" },
   night_club: { ns: "type", value: "bar" },
@@ -162,7 +162,9 @@ const TYPE_MAP: Record<string, { ns: TagNamespace; value: string }> = {
   burrito_restaurant: { ns: "staple", value: "burrito" },
   taco_restaurant: { ns: "staple", value: "tacos" },
   // → practical
-  vegetarian_restaurant: { ns: "practical", value: "vegetarian" },
+  // Google's label doesn't promise a kitchen with no meat in it, so it never
+  // claims Pure veg.
+  vegetarian_restaurant: { ns: "practical", value: "veg-options" },
   vegan_restaurant: { ns: "practical", value: "vegan-options" },
   // → vibe. Only one Google type carries a vibe honestly; the rest of the
   // namespace has no automatic source and is filled from the place's own words

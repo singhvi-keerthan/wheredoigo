@@ -1,13 +1,20 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  EMPTY_FILTERS, TAG_GROUPS, appliedOf, askBites, buildQuery, describe, fromAsk, labelOf, setMatch, toggleTag, withAsk,
+  type AskExtras, type Filters, type TagField,
+} from "@/lib/filterVocab";
+import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import { ChevronDown, Clock, MapPin, RefreshCw, Sparkles, X } from "lucide-react";
 import { parseFallback } from "@/lib/decide-fallback";
 import { geocodeArea } from "@/lib/places";
 import { BENGALURU_AREA_OPTIONS } from "@/lib/areas";
 import { ownerHeaders } from "@/lib/sync/client";
 import { TAG_OPTIONS } from "@/lib/types";
-import type { DecideQuery } from "@/lib/decide";
+import { matchModeOf, type DecideQuery } from "@/lib/decide";
+import { useDialogFocus } from "./useDialogFocus";
+import { useBack } from "./useBack";
+import MatchSwitch from "./MatchSwitch";
 
 // Ask, back on the map.
 //
@@ -16,83 +23,15 @@ import type { DecideQuery } from "@/lib/decide";
 // inside the deck's filter panel. The map still needs its own version: not a way
 // into the deck, but a way to narrow the pins you are already looking at.
 
-type FilterField =
-  | "area"
-  | "cuisine"
-  | "maxBudget"
-  | "minRating"
-  | "type"
-  | "staple"
-  | "occasion"
-  | "vibe"
-  | "practical";
-type Category = { id: FilterField; label: string; values: { value: string; label: string }[] };
-
-type Filters = {
-  // Parsed, not chipped. "somewhere I haven't tried" is a real narrowing and
-  // the map used to drop it on the floor: buildQuery hardcoded lifecycle:"any"
-  // and there was no field to put it in. There is still no chip for it — it
-  // shows up in the summary line instead, which is where the ask is echoed.
-  lifecycle: "any" | "watchlist" | "visited" | "favorites";
-  area: string;
-  cuisine: string;
-  maxBudget: number | null;
-  minRating: number | null;
-  type: string;
-  staple: string;
-  occasion: string;
-  vibe: string;
-  practical: string;
-  openNow: boolean;
+type Category = {
+  id: "area" | "maxBudget" | "minRating" | TagField;
+  label: string;
+  values: { value: string; label: string }[];
 };
 
-type Extras = Pick<
-  DecideQuery,
-  | "areaCenter"
-  | "keywords"
-  | "boostRatings"
-  | "excludeCuisines"
-  | "excludeTypes"
-  | "excludeStaples"
-  | "excludeOccasions"
-  | "excludeVibes"
-  | "excludePractical"
-> & {
-  // The FULL arrays the parse produced, kept beside the single-select chips.
-  // "japanese or korean" parses to both and the chip can only show one; without
-  // this the second one was silently dropped on the way to the ranker.
-  multi?: Partial<Record<MultiField, string[]>>;
-};
-
-type MultiField = "types" | "cuisines" | "staples" | "occasions" | "vibes" | "practical";
-
-// Chip field → the DecideQuery array it feeds.
-const MULTI_OF: Record<MultiField, keyof Filters> = {
-  types: "type",
-  cuisines: "cuisine",
-  staples: "staple",
-  occasions: "occasion",
-  vibes: "vibe",
-  practical: "practical",
-};
-
-const EMPTY_FILTERS: Filters = {
-  lifecycle: "any",
-  area: "",
-  cuisine: "",
-  maxBudget: null,
-  minRating: null,
-  type: "",
-  staple: "",
-  occasion: "",
-  vibe: "",
-  practical: "",
-  openNow: false,
-};
-
-const opt = (arr: string[]) => arr.map((v) => ({ value: v, label: v }));
+const opt = (arr: string[]) => arr.map((v) => ({ value: v, label: labelOf(v) }));
 const AREA_CAT: Category = { id: "area", label: "Area", values: opt(BENGALURU_AREA_OPTIONS) };
-const CUISINE_CAT: Category = { id: "cuisine", label: "Cuisine", values: opt(TAG_OPTIONS.cuisine) };
+const CUISINE_CAT: Category = { id: "cuisines", label: "Cuisine", values: opt(TAG_OPTIONS.cuisine) };
 const BUDGET_CAT: Category = {
   id: "maxBudget",
   label: "Budget",
@@ -108,119 +47,20 @@ const RATING_CAT: Category = {
 };
 const STANDARD_CATS: Category[] = [AREA_CAT, CUISINE_CAT, BUDGET_CAT, RATING_CAT];
 const TAG_CATS: Category[] = [
-  { id: "type", label: "Type", values: opt(TAG_OPTIONS.type) },
-  { id: "staple", label: "Staple", values: opt(TAG_OPTIONS.staple) },
-  { id: "occasion", label: "Occasion", values: opt(TAG_OPTIONS.occasion) },
-  { id: "vibe", label: "Vibe", values: opt(TAG_OPTIONS.vibe) },
+  { id: "types", label: "Type", values: opt(TAG_OPTIONS.type) },
+  { id: "staples", label: "Dishes & drinks", values: opt(TAG_OPTIONS.staple) },
+  { id: "occasions", label: "Good for", values: opt(TAG_OPTIONS.occasion) },
+  { id: "vibes", label: "Vibe", values: opt(TAG_OPTIONS.vibe) },
   { id: "practical", label: "Practical", values: opt(TAG_OPTIONS.practical) },
 ];
 
-// The values to send for one namespace. The chip holds one; the parse may have
-// found several. Keeping the rest only when the chip still shows the FIRST of
-// them means a hand-picked chip overrides the ask (you chose it, you meant it)
-// while an untouched one carries everything that was asked for.
-function valuesFor(f: Filters, x: Extras, field: MultiField): string[] | undefined {
-  const chip = f[MULTI_OF[field]] as string;
-  if (!chip) return undefined;
-  const parsed = x.multi?.[field];
-  return parsed?.length && parsed[0] === chip ? parsed : [chip];
-}
+const isTagField = (id: Category["id"]): id is TagField => TAG_GROUPS.some((g) => g.field === id);
 
-function buildQuery(f: Filters, x: Extras): DecideQuery {
-  const q: DecideQuery = { lifecycle: f.lifecycle };
-  if (f.openNow) q.openNow = true;
-  q.cuisines = valuesFor(f, x, "cuisines");
-  q.types = valuesFor(f, x, "types");
-  q.staples = valuesFor(f, x, "staples");
-  q.occasions = valuesFor(f, x, "occasions");
-  q.vibes = valuesFor(f, x, "vibes");
-  q.practical = valuesFor(f, x, "practical");
-  if (x.boostRatings?.length) q.boostRatings = x.boostRatings;
-  if (f.area) {
-    q.area = f.area;
-    if (x.areaCenter) q.areaCenter = x.areaCenter;
-  }
-  if (f.maxBudget != null) q.maxBudget = f.maxBudget;
-  if (f.minRating != null) q.minRating = f.minRating;
-  if (x.keywords?.length) q.keywords = x.keywords;
-  for (const k of [
-    "excludeCuisines",
-    "excludeTypes",
-    "excludeStaples",
-    "excludeOccasions",
-    "excludeVibes",
-    "excludePractical",
-  ] as const) {
-    if (x[k]?.length) q[k] = x[k];
-  }
-  return q;
-}
-
-function mergeParsed(f: Filters, q: DecideQuery): Filters {
-  return {
-    ...f,
-    lifecycle: q.lifecycle ?? f.lifecycle,
-    area: q.area ?? f.area,
-    cuisine: q.cuisines?.[0] ?? f.cuisine,
-    maxBudget: q.maxBudget ?? f.maxBudget,
-    minRating: q.minRating ?? f.minRating,
-    type: q.types?.[0] ?? f.type,
-    staple: q.staples?.[0] ?? f.staple,
-    occasion: q.occasions?.[0] ?? f.occasion,
-    vibe: q.vibes?.[0] ?? f.vibe,
-    practical: q.practical?.[0] ?? f.practical,
-    openNow: q.openNow ?? f.openNow,
-  };
-}
-
-function extrasFromParsed(prev: Extras, q: DecideQuery): Extras {
-  return {
-    areaCenter: q.area ? q.areaCenter : prev.areaCenter,
-    keywords: q.keywords,
-    // Parsed by both the model and the offline fallback, consumed by
-    // rankPlaces, and until now thrown away in between — "great ambiance" and
-    // "good value" had no effect on either surface.
-    boostRatings: q.boostRatings,
-    multi: {
-      types: q.types,
-      cuisines: q.cuisines,
-      staples: q.staples,
-      occasions: q.occasions,
-      vibes: q.vibes,
-      practical: q.practical,
-    },
-    excludeCuisines: q.excludeCuisines,
-    excludeTypes: q.excludeTypes,
-    excludeStaples: q.excludeStaples,
-    excludeOccasions: q.excludeOccasions,
-    excludeVibes: q.excludeVibes,
-    excludePractical: q.excludePractical,
-  };
-}
-
-const LIFECYCLE_LABEL: Record<Filters["lifecycle"], string> = {
-  any: "",
-  watchlist: "not been yet",
-  visited: "been before",
-  favorites: "favourites",
-};
-
-function summarize(f: Filters, text: string, basic = false) {
-  const bits: string[] = [];
-  if (text) bits.push(text);
-  // Says out loud that the sentence was read by the keyword parser, not the
-  // model. It changes what the results mean, so it belongs on the line that
-  // already tells you what you are looking at.
-  if (basic) bits.push("basic matching");
-  if (f.lifecycle !== "any") bits.push(LIFECYCLE_LABEL[f.lifecycle]);
-  if (f.area) bits.push(f.area);
-  for (const k of ["cuisine", "type", "staple", "occasion", "vibe", "practical"] as const) {
-    if (f[k]) bits.push(f[k]);
-  }
-  if (f.maxBudget != null) bits.push(`under ₹${f.maxBudget.toLocaleString("en-IN")}`);
-  if (f.minRating != null) bits.push(`${f.minRating.toFixed(1)}+`);
-  if (f.openNow) bits.push("open now");
-  return bits.join(" · ");
+// The line on the map that says what is filtering it. `basic` says out loud that
+// the sentence was read by the keyword parser, not the model: it changes what the
+// results mean.
+function summarize(f: Filters, text: string, basic: boolean) {
+  return [text, basic && "basic matching", describe(appliedOf(f))].filter(Boolean).join(" · ");
 }
 
 async function geocodeQueryArea(q: DecideQuery): Promise<DecideQuery> {
@@ -236,52 +76,52 @@ async function geocodeQueryArea(q: DecideQuery): Promise<DecideQuery> {
 
 export default function AskSheet({
   open,
+  active = false,
   ratingLabel = "Your rating",
   onClose,
   onApply,
+  onClear,
 }: {
   open: boolean;
+  // The map is filtered right now: opening again shows those picks to change.
+  active?: boolean;
   ratingLabel?: string;
   onClose: () => void;
   onApply: (q: DecideQuery, said: string) => void;
+  onClear?: () => void;
 }) {
   const [nl, setNl] = useState("");
   const [thinking, setThinking] = useState(false);
   const [filters, setFilters] = useState<Filters>(EMPTY_FILTERS);
-  const [extras, setExtras] = useState<Extras>({});
-  const [picker, setPicker] = useState<FilterField | null>(null);
+  const [extras, setExtras] = useState<AskExtras | null>(null);
+  // What is on the map, so leaving without applying drops the edits.
+  const applied = useRef<{ filters: Filters; extras: AskExtras | null }>({ filters: EMPTY_FILTERS, extras: null });
+  const [picker, setPicker] = useState<Category["id"] | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const pendingAsk = useRef<AbortController | null>(null);
 
   const dirty = useMemo(
-    () =>
-      !!nl.trim() ||
-      Object.entries(filters).some(([k, v]) =>
-        k === "openNow" ? v === true : k === "lifecycle" ? v !== "any" : v != null && v !== ""
-      ) ||
-      // `multi` is excluded: extrasFromParsed always writes the object (its
-      // fields may all be undefined), so counting it made `dirty` permanently
-      // true after ANY ask — which lit the Clear button and made the deck offer
-      // to loosen a lens that was narrowing nothing.
-      Object.entries(extras).some(([k, v]) =>
-        k === "multi" ? false : Array.isArray(v) ? v.length > 0 : v != null
-      ),
+    () => !!nl.trim() || appliedOf(filters).length > 0 || askBites(extras),
     [nl, filters, extras]
   );
   const openCat = picker ? [...STANDARD_CATS, ...TAG_CATS].find((c) => c.id === picker) ?? null : null;
-  const valueOf = (id: FilterField): string => {
+  const picked = (id: Category["id"]): string[] => {
     const v = filters[id];
-    return v == null || v === "" ? "" : String(v);
+    return Array.isArray(v) ? v : v == null || v === "" ? [] : [String(v)];
   };
 
+  const restore = useEffectEvent(() => {
+    const was = active ? applied.current : { filters: EMPTY_FILTERS, extras: null };
+    setNl("");
+    setThinking(false);
+    setFilters(was.filters);
+    setExtras(was.extras);
+    setPicker(null);
+  });
   useEffect(() => {
     if (!open) return;
     const t = window.setTimeout(() => {
-      setNl("");
-      setThinking(false);
-      setFilters(EMPTY_FILTERS);
-      setExtras({});
-      setPicker(null);
+      restore();
       inputRef.current?.focus();
     }, 60);
     return () => {
@@ -298,30 +138,32 @@ export default function AskSheet({
     return () => window.removeEventListener("keydown", onKey);
   }, [open, onClose]);
 
+  useBack(open, onClose);
+
   if (!open) return null;
 
-  const setField = (id: FilterField, value: string) => {
-    setFilters((f) => ({
-      ...f,
-      [id]: id === "maxBudget" || id === "minRating" ? (value ? Number(value) : null) : value,
-    }));
-    if (id === "area") setExtras((x) => ({ ...x, areaCenter: undefined }));
+  const pick = (id: Category["id"], value: string) => {
+    if (isTagField(id)) {
+      setFilters((f) => (value ? toggleTag(f, id, value) : { ...f, [id]: [] }));
+      return; // stays open: you may want two
+    }
+    setFilters((f) => ({ ...f, [id]: id === "area" ? value : value ? Number(value) : null }));
     setPicker(null);
   };
 
   const clear = () => {
+    // An answer still on its way would put the picks back.
+    pendingAsk.current?.abort();
+    pendingAsk.current = null;
+    setThinking(false);
     setNl("");
     setFilters(EMPTY_FILTERS);
-    setExtras({});
+    setExtras(null);
     setPicker(null);
+    if (active) onClear?.();
   };
 
-  const parseAsk = async (signal: AbortSignal): Promise<{
-    filters: Filters;
-    extras: Extras;
-    text: string;
-    basic: boolean;
-  } | null> => {
+  const parseAsk = async (signal: AbortSignal) => {
     const text = nl.trim();
     if (!text) return { filters, extras, text, basic: false };
     let q: DecideQuery;
@@ -349,40 +191,34 @@ export default function AskSheet({
     }
     if (signal.aborted) return null;
     q = await geocodeQueryArea(q);
-    const nextFilters = mergeParsed(filters, q);
-    const nextExtras = extrasFromParsed(extras, q);
-    return { filters: nextFilters, extras: nextExtras, text, basic };
+    return { ...fromAsk(filters, q, text), text, basic };
   };
 
-  const apply = async (parseText: boolean) => {
-    if (pendingAsk.current || !dirty) return;
+  const apply = async () => {
+    if (pendingAsk.current) return;
+    if (!dirty) {
+      // Every pick taken off: show the whole map again.
+      if (active) { onClear?.(); onClose(); }
+      return;
+    }
     const controller = new AbortController();
     pendingAsk.current = controller;
     setThinking(true);
-    const parsed = parseText
-      ? await parseAsk(controller.signal)
-      : { filters, extras, text: nl.trim(), basic: false };
+    const parsed = await parseAsk(controller.signal);
     if (!parsed || controller.signal.aborted) return;
-    const q = await geocodeQueryArea(buildQuery(parsed.filters, parsed.extras));
+    const q = await geocodeQueryArea(withAsk(buildQuery(parsed.filters), parsed.extras));
     if (controller.signal.aborted) return;
     pendingAsk.current = null;
     setThinking(false);
-    onApply(q, summarize(parsed.filters, parsed.text, parsed.basic));
+    applied.current = { filters: parsed.filters, extras: parsed.extras };
+    const text = parsed.text || (askBites(parsed.extras) ? parsed.extras!.said : "");
+    onApply(q, summarize(parsed.filters, text, parsed.basic));
     onClose();
   };
 
   return (
     <div className="fixed inset-0 z-50" style={{ background: "rgba(10,8,12,0.64)" }} onClick={onClose}>
-      <div
-        className="animate-rise absolute inset-x-0 bottom-0 max-h-[82vh] overflow-y-auto px-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] pt-4"
-        style={{
-          background: "var(--bg-raised)",
-          borderTopLeftRadius: "var(--radius-lg)",
-          borderTopRightRadius: "var(--radius-lg)",
-          boxShadow: "var(--shadow-sheet)",
-        }}
-        onClick={(e) => e.stopPropagation()}
-      >
+      <AskDialog>
         <div className="mb-3 flex items-center justify-between">
           <span className="eyebrow" style={{ color: "var(--accent)" }}>
             Ask
@@ -421,13 +257,13 @@ export default function AskSheet({
             ref={inputRef}
             value={nl}
             onChange={(e) => setNl(e.target.value)}
-            onKeyDown={(e) => e.key === "Enter" && apply(true)}
+            onKeyDown={(e) => e.key === "Enter" && void apply()}
             placeholder="Somewhere cheap in Indiranagar…"
             className="min-w-0 flex-1 bg-transparent py-2.5 text-[14px] outline-none"
             style={{ color: "var(--text-primary)" }}
           />
           <button
-            onClick={() => apply(true)}
+            onClick={() => apply()}
             disabled={thinking || !dirty}
             className="press flex shrink-0 items-center gap-1.5 px-3 py-1.5 text-[12.5px] font-bold disabled:opacity-40"
             style={{
@@ -441,19 +277,42 @@ export default function AskSheet({
           </button>
         </div>
 
+        {askBites(extras) && (
+          <button
+            onClick={() => setExtras(null)}
+            aria-label={`Remove “${extras!.said}”`}
+            className="press mt-2.5 flex min-h-[34px] max-w-full items-center gap-1.5 px-3 text-[12.5px] font-semibold"
+            style={{ borderRadius: "var(--radius-chip)", background: "oklch(0.97 0 0)", color: "oklch(0.16 0.006 260)" }}
+          >
+            <span className="truncate">“{extras!.said}”</span>
+            <X size={12} strokeWidth={2.5} className="shrink-0" />
+          </button>
+        )}
+
         <div className="mt-2.5 flex flex-wrap gap-1.5">
           {STANDARD_CATS.map((cat) => (
             <CatChip
               key={cat.id}
               cat={cat.id === "minRating" ? { ...cat, label: ratingLabel } : cat}
-              value={valueOf(cat.id)}
+              picked={picked(cat.id)}
               isOpen={picker === cat.id}
               onToggle={() => setPicker((p) => (p === cat.id ? null : cat.id))}
             />
           ))}
         </div>
         {openCat && STANDARD_CATS.some((c) => c.id === openCat.id) && (
-          <ValueList cat={openCat} value={valueOf(openCat.id)} onPick={setField} />
+          <ValueList cat={openCat} picked={picked(openCat.id)} onPick={pick}
+            match={
+              isTagField(openCat.id) && picked(openCat.id).length > 1 ? (
+                <MatchSwitch
+                  group={openCat.label}
+                  count={picked(openCat.id).length}
+                  mode={matchModeOf(filters.match, openCat.id)}
+                  onPick={(mode) => setFilters((f) => setMatch(f, openCat.id as TagField, mode))}
+                />
+              ) : null
+            }
+          />
         )}
 
         <div className="mt-3 pt-3" style={{ borderTop: "1px solid var(--border)" }}>
@@ -462,7 +321,7 @@ export default function AskSheet({
               <CatChip
                 key={cat.id}
                 cat={cat}
-                value={valueOf(cat.id)}
+                picked={picked(cat.id)}
                 isOpen={picker === cat.id}
                 onToggle={() => setPicker((p) => (p === cat.id ? null : cat.id))}
               />
@@ -481,13 +340,24 @@ export default function AskSheet({
             </button>
           </div>
           {openCat && TAG_CATS.some((c) => c.id === openCat.id) && (
-            <ValueList cat={openCat} value={valueOf(openCat.id)} onPick={setField} />
+            <ValueList cat={openCat} picked={picked(openCat.id)} onPick={pick}
+            match={
+              isTagField(openCat.id) && picked(openCat.id).length > 1 ? (
+                <MatchSwitch
+                  group={openCat.label}
+                  count={picked(openCat.id).length}
+                  mode={matchModeOf(filters.match, openCat.id)}
+                  onPick={(mode) => setFilters((f) => setMatch(f, openCat.id as TagField, mode))}
+                />
+              ) : null
+            }
+          />
           )}
         </div>
 
         <button
-          onClick={() => apply(!!nl.trim())}
-          disabled={thinking || !dirty}
+          onClick={() => apply()}
+          disabled={thinking || (!dirty && !active)}
           className="press mt-4 flex w-full items-center justify-center gap-2 py-3 text-[14px] font-bold disabled:opacity-40"
           style={{
             background: "oklch(0.97 0 0)",
@@ -498,32 +368,56 @@ export default function AskSheet({
           {thinking ? <RefreshCw size={14} className="animate-spin" /> : <MapPin size={14} strokeWidth={2.25} />}
           Show on map
         </button>
-      </div>
+      </AskDialog>
+    </div>
+  );
+}
+
+// Its own component so focus moves in when the sheet opens and back out when it closes.
+function AskDialog({ children }: { children: React.ReactNode }) {
+  const ref = useDialogFocus<HTMLDivElement>();
+  return (
+    <div
+      ref={ref}
+      role="dialog"
+      aria-modal="true"
+      aria-label="Filter places"
+      tabIndex={-1}
+      className="animate-rise absolute inset-x-0 bottom-0 max-h-[82vh] overflow-y-auto px-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] pt-4 outline-none"
+      style={{
+        background: "var(--bg-raised)",
+        borderTopLeftRadius: "var(--radius-lg)",
+        borderTopRightRadius: "var(--radius-lg)",
+        boxShadow: "var(--shadow-sheet)",
+      }}
+      onClick={(e) => e.stopPropagation()}
+    >
+      {children}
     </div>
   );
 }
 
 function CatChip({
   cat,
-  value,
+  picked,
   isOpen,
   onToggle,
 }: {
   cat: Category;
-  value: string;
+  picked: string[];
   isOpen: boolean;
   onToggle: () => void;
 }) {
-  const active = value !== "";
-  const chosen = cat.values.find((v) => v.value === value)?.label;
-  const shownLabel = active && chosen
+  const active = picked.length > 0;
+  const chosen = (cat.values.find((v) => v.value === picked[0])?.label ?? picked[0]) + (picked.length > 1 ? ` +${picked.length - 1}` : "");
+  const shownLabel = active
     ? cat.id === "minRating" ? `${cat.label} ${chosen}` : chosen
     : cat.label;
   const highlight = active || isOpen;
   return (
     <button
       onClick={onToggle}
-      className="press flex shrink-0 items-center gap-1 px-3 py-1.5 text-[12px] font-semibold capitalize transition-colors"
+      className="press flex shrink-0 items-center gap-1 px-3 py-1.5 text-[12px] font-semibold transition-colors"
       style={{
         borderRadius: "var(--radius-chip)",
         background: highlight ? "oklch(0.97 0 0)" : "transparent",
@@ -543,21 +437,34 @@ function CatChip({
 
 function ValueList({
   cat,
-  value,
+  picked,
+  match,
   onPick,
 }: {
   cat: Category;
-  value: string;
-  onPick: (id: FilterField, value: string) => void;
+  picked: string[];
+  match: React.ReactNode;
+  onPick: (id: Category["id"], value: string) => void;
 }) {
   const [customArea, setCustomArea] = useState("");
   const typedArea = customArea.trim();
-  const values = [{ value: "", label: "Any" }, ...cat.values];
+  const known = new Set(cat.values.map((v) => v.value));
+  const values = [
+    { value: "", label: "Any" },
+    ...cat.values,
+    ...picked.filter((v) => !known.has(v)).map((v) => ({ value: v, label: labelOf(v) })),
+  ];
   return (
     <div
       className="animate-rise scroll-quiet mt-2 flex max-h-[34vh] flex-col gap-2 overflow-y-auto p-3"
       style={{ background: "var(--bg-elevated)", border: "1px solid var(--border-strong)", borderRadius: "var(--radius-sm)" }}
     >
+      {isTagField(cat.id) && (
+        <div className="flex min-h-[36px] items-center justify-between gap-3 text-[12.5px]" style={{ color: "var(--text-tertiary)" }}>
+          {match ? "Places with" : "Pick one or more"}
+          {match}
+        </div>
+      )}
       {cat.id === "area" && (
         <div
           className="flex items-center gap-2 px-3"
@@ -590,12 +497,13 @@ function ValueList({
       )}
       <div className="flex flex-wrap gap-1.5">
         {values.map((v) => {
-          const on = value === v.value;
+          const on = v.value ? picked.includes(v.value) : picked.length === 0;
           return (
             <button
               key={v.value || "any"}
+              aria-pressed={on}
               onClick={() => onPick(cat.id, v.value)}
-              className="press px-3 py-1.5 text-[12.5px] font-semibold capitalize transition-colors"
+              className="press px-3 py-1.5 text-[12.5px] font-semibold transition-colors"
               style={{
                 borderRadius: "var(--radius-chip)",
                 background: on ? "oklch(0.97 0 0)" : "transparent",

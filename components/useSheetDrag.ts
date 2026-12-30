@@ -7,7 +7,7 @@ import { useRef } from "react";
 // `touch-none` class): dragging down past the threshold slides the sheet out
 // and closes; anything less springs back. Only the handle zone drags, so the
 // sheet's own scrolling is untouched. Pointer events cover touch + mouse.
-export function useSheetDrag(onClose: () => void) {
+export function useSheetDrag(onClose: () => unknown) {
   const sheetRef = useRef<HTMLDivElement | null>(null);
   const startY = useRef<number | null>(null);
 
@@ -36,7 +36,8 @@ export function useSheetDrag(onClose: () => void) {
       startY.current = null;
       if (dy > 80) {
         move(window.innerHeight, true);
-        setTimeout(onClose, 150); // let the slide-out play, then unmount
+        // Let the slide-out play, then unmount. A close that is refused comes back.
+        setTimeout(() => { if (onClose() === false) move(0, true); }, 150);
       } else {
         move(0, true);
       }

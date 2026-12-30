@@ -72,6 +72,7 @@ function projectPlace(raw: Place, photos: PublicPhoto[]): Place {
 
     tags: raw.tags ?? [],
     photos: publicPhotos(raw.id, photos),
+    removedTags: raw.removedTags,
     googleTypes: raw.googleTypes, // pin glyph fallback
     reelUrl: raw.reelUrl,
     source: raw.source, // "Swiggy reference" vs "ggl", and the attribution
@@ -100,7 +101,7 @@ export function relativeTime(iso: string): string {
 const PUBLIC_FIELDS = [
   "id", "googlePlaceId", "name", "address", "area", "city", "lat", "lng", "approxLocation",
   "status", "favorite", "neverAgain", "myRating", "swiggyRating", "myBudgetPerPerson",
-  "tags", "googleTypes", "reelUrl", "source", "createdAt", "updatedAt",
+  "tags", "removedTags", "googleTypes", "reelUrl", "source", "createdAt", "updatedAt",
 ] as const satisfies readonly (keyof Place)[];
 
 // Read to tell whether an older place's rating is Swiggy's, never sent out.

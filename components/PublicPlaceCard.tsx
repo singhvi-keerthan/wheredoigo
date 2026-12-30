@@ -1,5 +1,6 @@
 "use client";
 
+import { labelOf } from "@/lib/filterVocab";
 import SharePlaceButton from "./SharePlaceButton";
 
 import { useState } from "react";
@@ -104,7 +105,7 @@ export default function PublicPlaceCard({ place, onClose }: { place: Place; onCl
             <div className="mt-3 flex flex-wrap gap-1.5">
               {place.tags.slice(0, 8).map((t) => (
                 <span key={t.namespace + t.value} className="px-2.5 py-[4px] text-[11.5px]" style={TAG_CHIP}>
-                  {t.value}
+                  {labelOf(t.value)}
                 </span>
               ))}
             </div>

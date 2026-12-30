@@ -1,7 +1,7 @@
 "use client";
 
 import { useSyncExternalStore } from "react";
-import { TAG_OPTIONS, type Photo, type Place, type Tag, type TagNamespace, type Visit } from "./types";
+import { TAG_OPTIONS, removedAfter, withoutRemoved, type Photo, type Place, type Tag, type TagNamespace, type Visit } from "./types";
 import { SEED_PLACES } from "./seed";
 import { idbAvailable, idbDeletePhoto, idbGetAllPhotos, idbPutPhoto } from "./photoStore";
 import { canPublishVisitPhoto, mayContainGoogleContent, withoutGoogleContent } from "./placeContent";
@@ -231,7 +231,7 @@ export function rederiveTypeTags(places: Place[]): { places: Place[]; changedIds
   const next = places.map((p) => {
     if (!p.googleTypes?.length) return p;
     if (p.tags.some((t) => t.namespace === "type")) return p;
-    const derived = tagsFromGoogleTypes(p.googleTypes).filter((t) => t.namespace === "type");
+    const derived = withoutRemoved(tagsFromGoogleTypes(p.googleTypes), p.removedTags).filter((t) => t.namespace === "type");
     if (!derived.length) return p;
     const merged = mergeTags(p.tags, derived);
     if (merged.length === p.tags.length) return p;
@@ -607,7 +607,8 @@ export function toggleNeverAgain(id: string) {
 }
 
 export function setTags(id: string, tags: Tag[]) {
-  updatePlace(id, { tags });
+  const p = currentPlaces().find((x) => x.id === id);
+  if (p) updatePlace(id, { tags, removedTags: removedAfter(p.removedTags, p.tags, tags) });
 }
 
 interface VisitDraft {
@@ -666,10 +667,11 @@ export async function saveVisit(placeId: string, draft: VisitDraft, signal: Abor
       const current = places.find((p) => p.id === placeId && !p.deletedAt);
       if (!current) throw new Error("This place was removed before the visit could be saved.");
       const tags = current.tags.filter((t) => !draft.removedTags.some((r) => r.namespace === t.namespace && r.value === t.value));
+      const nextTags = mergeTags(tags, draft.addedTags);
       const updated: Place = {
         ...current, status: "visited", updatedAt: editTime(current),
         visits: [visit, ...current.visits], photos: [...current.photos, ...photos],
-        tags: mergeTags(tags, draft.addedTags), myRating: visit.rating ?? current.myRating,
+        tags: nextTags, removedTags: removedAfter(current.removedTags, current.tags, nextTags), myRating: visit.rating ?? current.myRating,
       };
       if (draft.ratings && Object.keys(draft.ratings).length) updated.ratings = { ...current.ratings, ...draft.ratings };
       if (draft.spend !== undefined) updated.myBudgetPerPerson = draft.spend;
