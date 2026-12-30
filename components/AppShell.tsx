@@ -486,8 +486,8 @@ export default function AppShell() {
 
       {/* top scrim — light wash so the dark-ink masthead reads over the map */}
       <div
-        className="pointer-events-none fixed inset-x-0 top-0 z-[2] h-28"
-        style={{ background: "linear-gradient(180deg, rgba(243,243,240,0.95), rgba(243,243,240,0))" }}
+        className="pointer-events-none fixed inset-x-0 top-0 z-[2] h-[calc(env(safe-area-inset-top)+104px)]"
+        style={{ background: "linear-gradient(180deg, rgba(243,243,240,0.97), rgba(243,243,240,0.9) 64%, rgba(243,243,240,0))" }}
       />
 
       {/* ===================== MASTHEAD — the app's name, and its mode toggle =====================

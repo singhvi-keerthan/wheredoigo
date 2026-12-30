@@ -1,8 +1,9 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
+import { ChevronDown, Clock } from "lucide-react";
 import { COVER_WAIT_MS } from "@/lib/covers";
-import { priceSigns } from "@/lib/format";
+import { priceSigns, weekHours } from "@/lib/format";
 import type { GooglePhotoAuthor } from "@/lib/google";
 import { loadGooglePlace, type OpenedGooglePlace } from "@/lib/places";
 import type { Photo } from "@/lib/types";
@@ -61,19 +62,35 @@ export function GooglePlaceInfo({ google, className = "" }: { google: OpenedGoog
 
   return (
     <div className={className} style={{ color: "var(--text-secondary)" }}>
-      <p className="text-[12px]" style={{ fontFamily: "var(--font-mono)" }}>
-        Google Maps
-        {rating != null && ` · ★ ${rating.toFixed(1)}`}
+      <p className="text-[13px]">
+        {rating != null && <span style={{ color: "var(--text-primary)" }}>★ {rating.toFixed(1)}</span>}
         {rating != null && count != null && ` (${count.toLocaleString("en-IN")})`}
+        {rating != null && " on "}Google Maps
         {price != null && ` · ${priceSigns(price)}`}
         {google?.limited && " · Limit reached"}
       </p>
+      {hours.length > 0 && <Hours lines={hours} />}
       {details?.summary && <p className="mt-1.5 text-[14px] leading-relaxed">{details.summary}</p>}
-      {hours.length > 0 && (
-        <ul className="mt-1.5 text-[12px]" style={{ fontFamily: "var(--font-mono)" }}>
-          {hours.map((line) => <li key={line}>{line}</li>)}
-        </ul>
-      )}
     </div>
+  );
+}
+
+// One line, not a timetable. The same hours all week say so; otherwise today's
+// are on the line and the rest of the week is a tap away.
+function Hours({ lines }: { lines: string[] }) {
+  const { daily, today, week } = weekHours(lines, new Date().getDay());
+  if (daily) return <p className="mt-1 flex items-center gap-1.5 text-[13px]"><Clock size={13} strokeWidth={2} /> {daily}</p>;
+  return (
+    <details className="group mt-1 text-[13px]">
+      <summary className="-my-1 flex w-fit cursor-pointer list-none items-center gap-1.5 py-2 [&::-webkit-details-marker]:hidden">
+        <Clock size={13} strokeWidth={2} /> {today ?? "Opening hours"}
+        <ChevronDown size={14} strokeWidth={2} className="transition-transform group-open:rotate-180" />
+      </summary>
+      <dl className="mt-1 grid w-fit grid-cols-[auto_auto] gap-x-5 gap-y-1 pl-5">
+        {week.map(({ days, hours }) => (
+          <Fragment key={days}><dt>{days}</dt><dd>{hours}</dd></Fragment>
+        ))}
+      </dl>
+    </details>
   );
 }

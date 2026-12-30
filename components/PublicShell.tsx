@@ -147,8 +147,8 @@ export default function PublicShell({ places, updatedAgo, initialPlaceId = null 
       <MapView places={visible} selectedId={selectedId} onSelect={setSelectedId} shared />
 
       <div
-        className="pointer-events-none fixed inset-x-0 top-0 z-[2] h-28"
-        style={{ background: "linear-gradient(180deg, rgba(243,243,240,0.95), rgba(243,243,240,0))" }}
+        className="pointer-events-none fixed inset-x-0 top-0 z-[2] h-[calc(env(safe-area-inset-top)+104px)]"
+        style={{ background: "linear-gradient(180deg, rgba(243,243,240,0.97), rgba(243,243,240,0.9) 64%, rgba(243,243,240,0))" }}
       />
 
       <header className="fixed inset-x-0 top-0 z-10 flex items-start gap-3 px-5 pt-[max(0.9rem,env(safe-area-inset-top))]">

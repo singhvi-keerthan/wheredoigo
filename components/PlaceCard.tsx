@@ -63,7 +63,7 @@ export default function PlaceCard({
       className="animate-rise relative px-5 pb-[max(1rem,env(safe-area-inset-bottom))] pt-2"
       style={{
         background: "var(--bg-raised)",
-        boxShadow: "var(--shadow-sheet)",
+        boxShadow: "0 -6px 28px rgba(0, 0, 0, 0.2)",
         borderTopLeftRadius: "var(--radius-lg)",
         borderTopRightRadius: "var(--radius-lg)",
       }}
