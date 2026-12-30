@@ -144,12 +144,12 @@ export default function PlaceCard({
       )}
 
       {/* one row: the thing to press, then the quick calls */}
-      <div className="mt-3.5 flex items-center gap-2">
+      <div className="mt-3.5 flex items-center gap-1.5">
         <a
           href={directionsUrl(place)}
           target="_blank"
           rel="noreferrer"
-          className="press flex h-12 min-w-0 flex-1 items-center justify-center gap-2 text-[14px] font-bold"
+          className="press flex h-12 min-w-0 flex-1 items-center justify-center gap-1.5 text-[14px] font-bold"
           style={WHITE_ACTION}
         >
           <Navigation size={15} strokeWidth={2.5} fill="currentColor" />
@@ -160,7 +160,7 @@ export default function PlaceCard({
           <>
             <button
               onClick={onLogVisit}
-              className="press flex h-12 shrink-0 items-center gap-1.5 px-4 text-[13.5px] font-semibold"
+              className="press flex h-12 shrink-0 items-center gap-1 px-3 text-[13.5px] font-semibold"
               style={INK_PILL}
             >
               <Check size={15} strokeWidth={2.5} /> Been
