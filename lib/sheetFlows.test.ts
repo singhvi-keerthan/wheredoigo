@@ -7,6 +7,7 @@ import BrowseSheet from "@/components/BrowseSheet";
 import CommandPalette from "@/components/CommandPalette";
 import MenuSheet from "@/components/MenuSheet";
 import ModeReveal from "@/components/ModeReveal";
+import PhotoStrip from "@/components/PhotoStrip";
 import PlaceCard from "@/components/PlaceCard";
 import PlaceDetail from "@/components/PlaceDetail";
 import PlaceWizard from "@/components/PlaceWizard";
@@ -473,7 +474,8 @@ it.each(["map card", "Browse", "Swipe"])("Back unwinds photo, page, and card whe
   }
 
   render();
-  click(pageTree, "View photo");
+  const [strip] = all<Parameters<typeof PhotoStrip>[0]>(pageTree, (_, type) => type === PhotoStrip);
+  strip.onOpen(0);
   render();
   expect(viewing).toBe(true);
   const back = () => {

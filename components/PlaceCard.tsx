@@ -1,13 +1,13 @@
 "use client";
 
-import { useRef, useState } from "react";
-import { Navigation, X, ChevronRight, Camera, Check, Ban, Trash2 } from "lucide-react";
+import { useState } from "react";
+import { Navigation, X, ChevronRight, Check, Ban, Trash2 } from "lucide-react";
 import { type Place } from "@/lib/types";
-import { addPhoto, removePhoto, removePlace, toggleNeverAgain } from "@/lib/store";
-import { resizeImage } from "@/lib/image";
+import { removePhoto, removePlace, toggleNeverAgain } from "@/lib/store";
 import { directionsUrl, photosSorted } from "@/lib/format";
-import { googlePhoto, GooglePhotoCredit, useGooglePlace } from "./GooglePlaceInfo";
+import { googlePhoto, useGooglePlace } from "./GooglePlaceInfo";
 import PhotoViewer from "./PhotoViewer";
+import PhotoStrip, { useAddPhotos } from "./PhotoStrip";
 import SharePlaceButton from "./SharePlaceButton";
 import { useSheetDrag } from "./useSheetDrag";
 import { StateDisc, StateLine, MetaLine, IgDot, WHITE_ACTION, INK_PILL, TAG_CHIP, litPill } from "./placeChrome";
@@ -15,10 +15,7 @@ import { StateDisc, StateLine, MetaLine, IgDot, WHITE_ACTION, INK_PILL, TAG_CHIP
 // Docked card shown when a pin is selected: the pin's sticker, grown up. The
 // state disc and the name are the two things the map just showed, so the card
 // reads as the pin opening rather than a form arriving. One row of controls in
-// thumb reach; photos are a strip you look at, not a drop zone with dashed
-// tiles. Adding a photo is one quiet circle, and only once you've been — the
-// OS picker offers the camera and the library itself, so the card no longer
-// needs two tiles to say so.
+// thumb reach; photos and the button that adds them are one strip.
 export default function PlaceCard({
   place,
   onOpen,
@@ -38,29 +35,16 @@ export default function PlaceCard({
   const photos = photosSorted(place);
   const referencePhoto = googlePhoto(google);
   if (referencePhoto) photos.push(referencePhoto);
-  const uploadRef = useRef<HTMLInputElement>(null);
+  const add = useAddPhotos(place.id);
   const [viewerIndex, setViewerIndex] = useState<number | null>(null);
   const { sheetRef, handleProps } = useSheetDrag(onClose);
-
-  const onFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(e.target.files ?? []);
-    e.target.value = "";
-    for (const file of files) {
-      try {
-        const dataUrl = await resizeImage(file);
-        addPhoto(place.id, { dataUrl, source: "mine", scope: "place", visitId: null });
-      } catch {
-        /* ignore bad image */
-      }
-    }
-  };
 
   if (!ready) return null;
 
   return (
     <div
       ref={sheetRef}
-      className="animate-rise relative px-5 pb-[max(1rem,env(safe-area-inset-bottom))] pt-2"
+      className="animate-rise relative mx-auto w-full max-h-[calc(100dvh-8px)] max-w-[680px] overflow-y-auto overflow-x-hidden px-5 scroll-quiet pb-[max(1rem,env(safe-area-inset-bottom))]"
       style={{
         background: "var(--bg-raised)",
         boxShadow: "0 -6px 28px rgba(0, 0, 0, 0.2)",
@@ -68,17 +52,20 @@ export default function PlaceCard({
         borderTopRightRadius: "var(--radius-lg)",
       }}
     >
-      <div {...handleProps} className="flex cursor-grab touch-none justify-center pb-3 pt-0.5">
-        <span className="h-[5px] w-10 rounded-full" style={{ background: "var(--ink-line)" }} />
+      {/* stays in reach when a short screen makes the card scroll */}
+      <div className="sticky top-0 z-10">
+        <div {...handleProps} className="flex cursor-grab touch-none justify-center pb-3 pt-2.5">
+          <span className="h-[5px] w-10 rounded-full" style={{ background: "var(--ink-line)" }} />
+        </div>
+        <button
+          onClick={onClose}
+          aria-label="Close"
+          className="press absolute right-0 top-2.5 grid h-8 w-8 place-items-center rounded-full"
+          style={{ background: "rgba(58,58,66,0.9)", color: "var(--text-secondary)" }}
+        >
+          <X size={14} strokeWidth={2.25} />
+        </button>
       </div>
-      <button
-        onClick={onClose}
-        aria-label="Close"
-        className="press absolute right-4 top-3 z-10 grid h-8 w-8 place-items-center rounded-full"
-        style={{ background: "rgba(255,255,255,0.07)", color: "var(--text-secondary)" }}
-      >
-        <X size={14} strokeWidth={2.25} />
-      </button>
 
       {/* the sticker — tap anywhere on it to open the place */}
       <button onClick={onOpen} className="flex w-full items-start gap-3.5 pr-7 text-left">
@@ -112,28 +99,9 @@ export default function PlaceCard({
         </div>
       )}
 
-      {/* photos — a strip to look at; one tap opens the viewer */}
-      {photos.length > 0 && (
-        <div className="scroll-quiet -mx-5 mt-3.5 flex gap-2 overflow-x-auto px-5">
-          {photos.map((ph, i) => (
-            <div key={ph.id} className="shrink-0">
-              <button
-                onClick={() => setViewerIndex(i)}
-                aria-label="View photo"
-                className="press h-[84px] w-[84px] shrink-0 overflow-hidden"
-                style={{ borderRadius: "var(--radius-sm)", background: "var(--bg-elevated)" }}
-              >
-                <img src={ph.dataUrl} alt="" draggable={false} className="h-full w-full object-cover" />
-              </button>
-              {ph.source === "google" && (
-                <p className="mt-1 leading-tight" style={{ color: "var(--text-tertiary)" }}>
-                  <GooglePhotoCredit authors={google?.details?.photoAuthors} />
-                </p>
-              )}
-            </div>
-          ))}
-        </div>
-      )}
+      <div className="mt-3.5">
+        <PhotoStrip size="card" photos={photos} googleAuthors={google?.details?.photoAuthors} onOpen={setViewerIndex} add={add} />
+      </div>
 
       {(google?.details?.googleRating != null || google?.limited) && (
         <p className="mt-1.5 text-[12px]" style={{ color: "var(--text-secondary)" }}>
@@ -156,7 +124,7 @@ export default function PlaceCard({
           Directions
         </a>
         <SharePlaceButton key={place.id} place={place} />
-        {watchlist ? (
+        {watchlist && (
           <>
             <button
               onClick={onLogVisit}
@@ -175,15 +143,6 @@ export default function PlaceCard({
               <Ban size={16} strokeWidth={2.25} />
             </button>
           </>
-        ) : (
-          <button
-            onClick={() => uploadRef.current?.click()}
-            aria-label="Add a photo"
-            className="press grid h-12 w-12 shrink-0 place-items-center"
-            style={INK_PILL}
-          >
-            <Camera size={17} strokeWidth={2} />
-          </button>
         )}
         {place.reelUrl && (
           <a
@@ -210,7 +169,6 @@ export default function PlaceCard({
       >
         <Trash2 size={13} /> Remove from map
       </button>
-      <input ref={uploadRef} type="file" accept="image/*" multiple hidden onChange={onFile} />
 
       {viewerIndex !== null && (
         <PhotoViewer
@@ -220,6 +178,7 @@ export default function PlaceCard({
           photos={photos}
           startIndex={viewerIndex}
           onClose={() => setViewerIndex(null)}
+          add={add}
           onDelete={(id) => removePhoto(place.id, id)}
         />
       )}

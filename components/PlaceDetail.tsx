@@ -1,51 +1,40 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import {
-  X, Navigation, Heart, Ban, Star, Plus, Camera, Trash2, MapPinOff, Check, Clapperboard, Pencil,
+  X, Navigation, Heart, Ban, Star, Plus, Trash2, MapPinOff, Check, Clapperboard, Pencil,
 } from "lucide-react";
 import {
-  usePlace, updatePlace, toggleFavorite, toggleNeverAgain, setTags, addPhoto, removePhoto,
+  usePlace, updatePlace, toggleFavorite, toggleNeverAgain, setTags, removePhoto,
   removePlace, useCustomTags, addCustomTag,
 } from "@/lib/store";
 import { TAG_OPTIONS, NAMESPACE_LABELS, namespacesFor, type TagNamespace, type Tag } from "@/lib/types";
-import { stateMeta, directionsUrl, relativeDate, photosSorted } from "@/lib/format";
-import { resizeImage } from "@/lib/image";
+import { directionsUrl, relativeDate, photosSorted } from "@/lib/format";
 import PlaceWizard from "./PlaceWizard";
 import PhotoViewer from "./PhotoViewer";
+import PhotoStrip, { useAddPhotos } from "./PhotoStrip";
 import SharePlaceButton from "./SharePlaceButton";
-import PlaceGlyph from "./PlaceGlyph";
 import { useSheetDrag } from "./useSheetDrag";
 import { PoweredBySwiggy } from "./PoweredBySwiggy";
 import OpenInSwiggy from "./OpenInSwiggy";
 import { StateLine, MetaLine, IgDot, WHITE_ACTION, INK_PILL, TAG_CHIP, litPill } from "./placeChrome";
 
-import { googlePhoto, GooglePhotoCredit, GooglePlaceInfo, useGooglePlace } from "./GooglePlaceInfo";
+import { googlePhoto, GooglePlaceInfo, useGooglePlace } from "./GooglePlaceInfo";
 
-// The photo box takes the cover's own shape, clamped — the swipe card's rule,
-// so a place's photo sits the same way here as on the deck. A portrait phone
-// shot (3:4) lands near square rather than cropped to a letterbox; the whole
-// picture is one tap away in the viewer.
-const PHOTO_MIN = 0.85;
-const PHOTO_MAX = 1.5;
-const PHOTO_DEFAULT = 1.33;
-
-// The place screen — the pin, opened. It starts on the photo, full-bleed to
-// the sheet's own edges (the card's hero), and everything else reads down from
-// the name in the type hierarchy: serif name, mono data, sans prose. No
+// The place screen — the pin, opened. It starts with the name, then the
+// photos at their own shapes, and everything else reads down in the type
+// hierarchy: serif name, mono data, sans prose. No
 // section eyebrows, no rules, no boxed fields: the rhythm is spacing and
 // weight, and every edit happens in place on the thing being edited.
 export default function PlaceDetail({ id, onClose }: { id: string | null; onClose: () => void }) {
   const place = usePlace(id);
   const customTags = useCustomTags();
-  const uploadRef = useRef<HTMLInputElement>(null);
+  const add = useAddPhotos(id ?? undefined);
   const [editingTags, setEditingTags] = useState(false);
   const [editingNote, setEditingNote] = useState(false);
   const [editingReel, setEditingReel] = useState(false);
   const [visitWizard, setVisitWizard] = useState(false); // guided watchlist → visited form
   const [viewerIndex, setViewerIndex] = useState<number | null>(null);
-  const [shot, setShot] = useState(0); // which photo the hero is on
-  const [ratio, setRatio] = useState<number | null>(null);
   const { sheetRef, handleProps } = useSheetDrag(onClose);
 
   const { google, ready } = useGooglePlace(place?.googlePlaceId);
@@ -73,7 +62,6 @@ export default function PlaceDetail({ id, onClose }: { id: string | null; onClos
   }, [open, covered, onClose]);
 
   if (!place || (!ready && !place.photos.some((ph) => ph.source === "mine"))) return null;
-  const meta = stateMeta(place);
   const visited = place.status === "visited";
   const photos = photosSorted(place);
   const referencePhoto = googlePhoto(google);
@@ -90,151 +78,35 @@ export default function PlaceDetail({ id, onClose }: { id: string | null; onClos
     );
   };
 
-  // Place-scoped photos. One picker: the OS offers the camera and the library
-  // itself. Each file is resized sequentially (low peak memory); bad frames skip.
-  const onFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(e.target.files ?? []);
-    e.target.value = "";
-    for (const file of files) {
-      try {
-        const dataUrl = await resizeImage(file);
-        addPhoto(place.id, { dataUrl, source: "mine", scope: "place", visitId: null });
-      } catch {
-        /* ignore bad image */
-      }
-    }
-  };
-  const pickPhoto = () => uploadRef.current?.click();
-
   return (
     <>
     <div className="fixed inset-0 z-40" style={{ background: "rgba(6,7,10,0.62)" }} onClick={onClose}>
       <div
         ref={sheetRef}
-        className="scroll-quiet absolute inset-x-0 bottom-0 max-h-[92dvh] overflow-y-auto overflow-x-hidden pb-[max(1.5rem,env(safe-area-inset-bottom))]"
+        className="scroll-quiet absolute inset-x-0 bottom-0 mx-auto max-h-[92dvh] max-w-[680px] overflow-y-auto overflow-x-hidden pb-[max(1.5rem,env(safe-area-inset-bottom))]"
         style={{ background: "var(--sheet)", borderTopLeftRadius: "var(--radius-lg)", borderTopRightRadius: "var(--radius-lg)", boxShadow: "var(--shadow-sheet)" }}
         onClick={(e) => e.stopPropagation()}
       >
-        {/* The grab handle rides on the photo and scrolls away with it; only
-            the close stays put, as a glass circle that reads over a picture
-            and over text alike. A sticky handle would sit on the name once
-            the sheet is scrolled. */}
         <div {...handleProps} className="absolute inset-x-0 top-0 z-10 flex cursor-grab touch-none justify-center pb-3 pt-2.5">
-          <span className="h-[5px] w-10 rounded-full" style={{ background: "rgba(255,255,255,0.55)", boxShadow: "0 1px 4px rgba(0,0,0,0.35)" }} />
+          <span className="h-[5px] w-10 rounded-full" style={{ background: "var(--ink-line)" }} />
         </div>
+        {/* Close stays put while the page scrolls, over photos and text alike. */}
         <div className="sticky top-0 z-10 h-0">
           <button
             onClick={onClose}
             aria-label="Close"
-            className="press absolute right-4 top-3 grid h-9 w-9 place-items-center rounded-full"
-            style={{ background: "rgba(10,11,16,0.45)", color: "#fff", backdropFilter: "blur(14px)", WebkitBackdropFilter: "blur(14px)" }}
+            className="press absolute right-4 top-3 grid h-11 w-11 place-items-center rounded-full"
+            style={{ background: "rgba(38,40,48,0.82)", color: "#fff", backdropFilter: "blur(14px)", WebkitBackdropFilter: "blur(14px)" }}
           >
-            <X size={15} strokeWidth={2.25} />
+            <X size={16} strokeWidth={2.25} />
           </button>
         </div>
 
-        {/* ---- the photo, the card's way: full-bleed, at its own shape ---- */}
-        {photos.length > 0 ? (
-          <div
-            className="relative w-full overflow-hidden"
-            style={{
-              aspectRatio: String(ratio ?? PHOTO_DEFAULT),
-              maxHeight: "46vh",
-              background: "var(--bg-elevated)",
-              borderTopLeftRadius: "var(--radius-lg)",
-              borderTopRightRadius: "var(--radius-lg)",
-            }}
-          >
-            <div
-              onScroll={(e) => {
-                const el = e.currentTarget;
-                if (!el.clientWidth) return;
-                setShot(Math.max(0, Math.min(photos.length - 1, Math.round(el.scrollLeft / el.clientWidth))));
-              }}
-              className="scroll-quiet flex h-full w-full snap-x snap-mandatory overflow-x-auto"
-            >
-              {photos.map((ph, i) => (
-                <button
-                  key={ph.id}
-                  onClick={() => setViewerIndex(i)}
-                  aria-label="View photo"
-                  className="h-full w-full shrink-0 snap-center"
-                >
-                  <img
-                    src={ph.dataUrl}
-                    alt=""
-                    draggable={false}
-                    className="h-full w-full object-cover"
-                    onLoad={
-                      i === 0
-                        ? (e) => {
-                            const img = e.currentTarget;
-                            if (!img.naturalWidth || !img.naturalHeight) return;
-                            setRatio(Math.min(PHOTO_MAX, Math.max(PHOTO_MIN, img.naturalWidth / img.naturalHeight)));
-                          }
-                        : undefined
-                    }
-                  />
-                </button>
-              ))}
-            </div>
-            {/* feather into the sheet, so the photo ends as an edge of the
-                page rather than a seam against the name */}
-            <div
-              className="pointer-events-none absolute inset-x-0 bottom-0 h-14"
-              style={{ background: "linear-gradient(0deg, var(--sheet), transparent)" }}
-            />
-            {photos.length > 1 && (
-              <div className="pointer-events-none absolute inset-x-0 bottom-0 flex gap-1.5 px-5 pb-3">
-                {photos.map((ph, i) => (
-                  <span
-                    key={ph.id}
-                    className="h-[3px] flex-1 rounded-full"
-                    style={{
-                      background: i === shot ? "rgba(255,255,255,0.95)" : "rgba(255,255,255,0.3)",
-                      transition: "background 0.2s ease",
-                    }}
-                  />
-                ))}
-              </div>
-            )}
-          </div>
-        ) : (
-          // No photo yet: the pin itself, blown up on its own colour — the one
-          // place colour on the sheet — and the invitation to give it one.
-          <div
-            className="flex min-h-[78px] w-full items-center px-5 pt-5"
-            style={{
-              background: `linear-gradient(180deg, color-mix(in srgb, ${meta.color} 28%, var(--sheet)), var(--sheet))`,
-              borderTopLeftRadius: "var(--radius-lg)",
-              borderTopRightRadius: "var(--radius-lg)",
-            }}
-          >
-            <div className="flex items-center gap-3">
-              <span
-                className="grid place-items-center"
-                style={{ width: 42, height: 42, borderRadius: 12, background: meta.color, color: "#fff", boxShadow: "0 12px 26px -10px rgba(0,0,0,0.55)" }}
-              >
-                <PlaceGlyph place={place} size={28} strokeWidth={2} />
-              </span>
-              <button onClick={pickPhoto} className="press inline-flex h-11 items-center gap-1.5 px-4 text-[13px] font-semibold" style={INK_PILL}>
-                <Camera size={14} strokeWidth={2.25} /> Add a photo
-              </button>
-            </div>
-          </div>
-        )}
-
-        {photos[shot]?.source === "google" && (
-          <div className="px-5 text-right" style={{ color: "var(--text-tertiary)" }}>
-            <GooglePhotoCredit authors={google?.details?.photoAuthors} />
-          </div>
-        )}
-
-        <div className="relative px-5 pt-3">
+        <div className="relative px-5 pt-7">
           {/* ---- who this is ---- */}
           <StateLine place={place} />
           <h1
-            className="mt-1 text-[34px] leading-[1.02] tracking-[-0.01em]"
+            className="mt-1 pr-14 text-[34px] leading-[1.02] tracking-[-0.01em]"
             style={{ fontFamily: "var(--font-serif)", color: "var(--text-primary)" }}
           >
             {place.name}
@@ -254,6 +126,10 @@ export default function PlaceDetail({ id, onClose }: { id: string | null; onClos
               Approximate pin — not the exact spot
             </p>
           )}
+
+          <div className="mt-4">
+            <PhotoStrip size="page" photos={photos} googleAuthors={google?.details?.photoAuthors} onOpen={setViewerIndex} add={add} />
+          </div>
 
           {/* ---- one row: the thing to press, then your calls ---- */}
           <div className="mt-4 flex items-center gap-2">
@@ -279,13 +155,7 @@ export default function PlaceDetail({ id, onClose }: { id: string | null; onClos
             >
               <Ban size={18} /> Skip
             </button>
-            {photos.length > 0 && (
-              <button onClick={pickPhoto} aria-label="Add a photo" className="press grid h-12 w-12 shrink-0 place-items-center" style={INK_PILL}>
-                <Camera size={17} strokeWidth={2} />
-              </button>
-            )}
           </div>
-          <input ref={uploadRef} type="file" accept="image/*" multiple hidden onChange={onFile} />
 
           {/* ---- where it came from: the reel, Swiggy ---- */}
           {editingReel ? (
@@ -493,6 +363,7 @@ export default function PlaceDetail({ id, onClose }: { id: string | null; onClos
         photos={photos}
         startIndex={viewerIndex}
         onClose={() => setViewerIndex(null)}
+        add={add}
         onDelete={(id) => removePhoto(place.id, id)}
       />
     )}

@@ -3,13 +3,13 @@
 import SharePlaceButton from "./SharePlaceButton";
 
 import { useState } from "react";
-import Image from "next/image";
 import { Star, Navigation, X, MapPin, MapPinOff } from "lucide-react";
 import type { Place } from "@/lib/types";
 import { leadPrice, leadRating, directionsUrl, photosSorted } from "@/lib/format";
 import { PoweredBySwiggy } from "./PoweredBySwiggy";
 import PhotoViewer from "./PhotoViewer";
-import { googlePhoto, GooglePhotoCredit, GooglePlaceInfo, useGooglePlace } from "./GooglePlaceInfo";
+import PhotoStrip from "./PhotoStrip";
+import { googlePhoto, GooglePlaceInfo, useGooglePlace } from "./GooglePlaceInfo";
 import { useSheetDrag } from "./useSheetDrag";
 import { StateDisc, StateLine, IgDot, WHITE_ACTION, INK_PILL, TAG_CHIP } from "./placeChrome";
 
@@ -115,29 +115,11 @@ export default function PublicPlaceCard({ place, onClose }: { place: Place; onCl
           <GooglePlaceInfo google={google} className="mt-3 hidden sm:block" />
         </div>
 
-        {/* photos: the picture is what someone opens this for. One fills the
-            width; several are a strip. View only, no add, no delete. */}
+        {/* photos: the picture is what someone opens this for. View only, no
+            add, no delete. */}
         {photos.length > 0 && (
-          <div className={`mt-3.5 flex gap-2 sm:mt-0 sm:w-[340px] sm:shrink-0 ${photos.length > 1 ? "scroll-quiet -mx-5 overflow-x-auto px-5 sm:mx-0 sm:px-0" : ""}`}>
-            {photos.map((ph, i) => (
-              <div
-                key={ph.id}
-                className={`relative h-[172px] overflow-hidden ${photos.length > 1 ? "w-[230px] shrink-0" : "w-full"}`}
-                style={{ borderRadius: "var(--radius)", background: "var(--bg-elevated)" }}
-              >
-                <button onClick={() => setViewerIndex(i)} aria-label="View photo" className="absolute inset-0">
-                  <Image src={ph.dataUrl} alt="" fill unoptimized className="object-cover" />
-                </button>
-                {ph.source === "google" && (
-                  <p
-                    className="pointer-events-none absolute inset-x-0 bottom-0 truncate px-3 pb-2 pt-7 leading-tight [&_a]:pointer-events-auto"
-                    style={{ color: "#fff", background: "linear-gradient(0deg, rgba(0,0,0,0.72), rgba(0,0,0,0))" }}
-                  >
-                    <GooglePhotoCredit authors={google?.details?.photoAuthors} />
-                  </p>
-                )}
-              </div>
-            ))}
+          <div className="mt-3.5 sm:mt-0 sm:w-[340px] sm:shrink-0">
+            <PhotoStrip size="card" photos={photos} googleAuthors={google?.details?.photoAuthors} onOpen={setViewerIndex} />
           </div>
         )}
       </div>
