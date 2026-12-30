@@ -1,9 +1,9 @@
 "use client";
 
 import { useRef, useState } from "react";
-import { Navigation, X, ChevronRight, Camera, Check, Ban } from "lucide-react";
+import { Navigation, X, ChevronRight, Camera, Check, Ban, Trash2 } from "lucide-react";
 import { type Place } from "@/lib/types";
-import { addPhoto, removePhoto, toggleNeverAgain } from "@/lib/store";
+import { addPhoto, removePhoto, removePlace, toggleNeverAgain } from "@/lib/store";
 import { resizeImage } from "@/lib/image";
 import { directionsUrl, photosSorted } from "@/lib/format";
 import { googlePhoto, GooglePhotoCredit, useGooglePlace } from "./GooglePlaceInfo";
@@ -198,6 +198,18 @@ export default function PlaceCard({
           </a>
         )}
       </div>
+      <button
+        onClick={() => {
+          if (window.confirm(`Remove “${place.name}” and its photos from your map?`)) {
+            removePlace(place.id);
+            onClose();
+          }
+        }}
+        className="press mx-auto -mb-2 mt-1.5 flex h-11 items-center justify-center gap-1.5 px-4 text-[12.5px] font-medium"
+        style={{ color: "var(--text-secondary)" }}
+      >
+        <Trash2 size={13} /> Remove from map
+      </button>
       <input ref={uploadRef} type="file" accept="image/*" multiple hidden onChange={onFile} />
 
       {viewerIndex !== null && (
